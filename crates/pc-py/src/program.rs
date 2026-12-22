@@ -600,6 +600,24 @@ struct KvIo<'k> {
     done: &'k [usize],
 }
 
+/// PC_TL: what the step numbers of a trace stand for, $PC_TL_OUT/<label>.steps, one `step op output` line each. The output
+/// is the graph's name for it (graph.json's `output`, whose `step` says where in the model it is). Written once per block.
+fn tl_names(label: &str, steps: &[pc_program::bind::Step], names: &[String]) {
+    thread_local!(static DONE: std::cell::RefCell<std::collections::BTreeSet<String>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) });
+    if !DONE.with(|d| d.borrow_mut().insert(label.to_string())) {
+        return;
+    }
+    let mut out = String::new();
+    for (i, s) in steps.iter().enumerate() {
+        let op = format!("{:?}", s.op);
+        let op = op.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+        out.push_str(&format!("{i} {op} {}\n", names.get(s.var as usize).map_or("-", String::as_str)));
+    }
+    let dir = std::env::var("PC_TL_OUT").unwrap_or_else(|_| ".".into());
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}.steps", label)), out);
+}
+
 /// PC_TL=<prefix>*: the run of block `label` opens in the trace; past PC_TL_RUNS runs (default 99) the trace goes to
 /// $PC_TL_OUT/token.tl (`run label step device ns` lines) once, the devices synchronized, and stops.
 fn tl_run(prefix: &str, label: String, here: &pc_cuda::Device, there: Option<&pc_cuda::Device>) -> PyResult<()> {
@@ -637,12 +655,9 @@ fn tl_run(prefix: &str, label: String, here: &pc_cuda::Device, there: Option<&pc
         TL.with(|t| -> PyResult<()> {
             let mut g = t.borrow_mut();
             if g.is_none() {
-                // SAFETY: plain allocation call
-                let buf = unsafe { pc_kernels::pc_stamp_alloc(CAP) };
-                if buf.is_null() {
-                    return Err(PyRuntimeError::new_err("PC_TL: cudaHostAlloc failed"));
-                }
-                *g = Some(Tl { label: prefix.into(), buf, cap: CAP, marks: vec![], n: 0, on: false, cur: 0, runs: vec![] });
+                let host = here.is_host();
+                let buf = Tl::alloc(CAP, host).ok_or_else(|| PyRuntimeError::new_err("PC_TL: cudaHostAlloc failed"))?;
+                *g = Some(Tl { label: prefix.into(), buf, cap: CAP, marks: vec![], n: 0, on: false, cur: 0, runs: vec![], host });
             }
             if let Some(tl) = g.as_mut().filter(|tl| tl.cap > 0) {
                 tl.runs.push((label, tl.marks.len()));
@@ -1028,21 +1043,21 @@ fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], 
                     // devices), written to $PC_TL_OUT/<label>.tl after each run
                     let tl_all = pc_program::replay::tl_prefix().is_some_and(|p| b.label.starts_with(p));
                     if tl_all {
+                        tl_names(&b.label, &b.steps, &b.names);
                         pc_program::replay::tl_stage(6);
                         pc_program::replay::TL.with(|t| t.borrow_mut().iter_mut().for_each(|tl| tl.on = true));
                     }
                     let tl_here = std::env::var("PC_TL").is_ok_and(|v| v == b.label);
                     if tl_here {
+                        tl_names(&b.label, &b.steps, &b.names);
                         pc_program::replay::TL.with(|t| -> pc_program::Result<()> {
                             let mut g = t.borrow_mut();
                             if g.is_none() {
                                 let cap = 4 * b.steps.len() + 256;
-                                // SAFETY: plain allocation call
-                                let buf = unsafe { pc_kernels::pc_stamp_alloc(cap) };
-                                if buf.is_null() {
-                                    return Err(pc_program::Error::Replay { block: b.label.clone(), msg: "PC_TL: cudaHostAlloc failed".into() });
-                                }
-                                *g = Some(pc_program::replay::Tl { label: b.label.clone(), buf, cap, marks: vec![], n: 0, on: false, cur: 0, runs: vec![] });
+                                let host = dev.device.is_host();
+                                let buf = pc_program::replay::Tl::alloc(cap, host)
+                                    .ok_or_else(|| pc_program::Error::Replay { block: b.label.clone(), msg: "PC_TL: cudaHostAlloc failed".into() })?;
+                                *g = Some(pc_program::replay::Tl { label: b.label.clone(), buf, cap, marks: vec![], n: 0, on: false, cur: 0, runs: vec![], host });
                             }
                             // marks accumulate over the runs: a graph segment's stamps carry the indices of its capture
                             // (written again at every replay), an eager step's those of its latest issue

@@ -2211,6 +2211,35 @@ pub struct Tl {
     pub cur: u32,
     /// PC_TL=<prefix>*: the runs traced so far, (block label, its first mark)
     pub runs: Vec<(String, usize)>,
+    /// The host device (PERSEUS_DEVICE=cpu): its launches run inline, so the host's clock after one is its end.
+    pub host: bool,
+}
+
+impl Tl {
+    /// `cap` words for the stamps (None: the allocation failed), leaked like the trace itself.
+    pub fn alloc(cap: usize, host: bool) -> Option<*mut u64> {
+        if host {
+            return Some(Box::leak(vec![0u64; cap].into_boxed_slice()).as_mut_ptr());
+        }
+        // SAFETY: plain allocation call
+        let buf = unsafe { pc_kernels::pc_stamp_alloc(cap) };
+        (!buf.is_null()).then_some(buf)
+    }
+
+    /// The time everything issued on `raw` so far ends, into word `n`; 0 = done or launched.
+    fn stamp(&self, raw: *mut std::ffi::c_void) -> i32 {
+        if self.host {
+            // SAFETY: callers keep n < cap
+            unsafe { self.buf.add(self.n).write_volatile(now_ns()) };
+            return 0;
+        }
+        // SAFETY: mapped portable host memory of `cap` words; a live stream of the current device
+        unsafe { pc_kernels::pc_stamp(self.buf, self.n as i32, raw) }
+    }
+}
+
+fn now_ns() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos() as u64)
 }
 
 /// PC_TL=<prefix>* (diagnostic): the trace of whole tokens, the devices never synchronized for it: every block whose
@@ -2227,8 +2256,7 @@ pub fn tl_stream(k: u32, code: u8, raw: *mut std::ffi::c_void) {
     }
     TL.with(|t| {
         if let Some(tl) = t.borrow_mut().as_mut().filter(|tl| !tl.runs.is_empty() && tl.n < tl.cap) {
-            // SAFETY: mapped portable host memory of `cap` words; a live stream of the current device
-            if unsafe { pc_kernels::pc_stamp(tl.buf, tl.n as i32, raw) } == 0 {
+            if tl.stamp(raw) == 0 {
                 tl.marks.push((k, code, tl.n as u32));
                 tl.n += 1;
             }
@@ -2286,8 +2314,7 @@ fn tl_mark<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, i: usiz
         let mut g = t.borrow_mut();
         let Some(tl) = g.as_mut().filter(|tl| tl.on && tl.n + 1 < tl.cap) else { return Ok(()) };
         if d == 0 {
-            // SAFETY: mapped portable host memory of `cap` words
-            let e = unsafe { pc_kernels::pc_stamp(tl.buf, tl.n as i32, rt.ex.compute.raw() as *mut std::ffi::c_void) };
+            let e = tl.stamp(rt.ex.compute.raw() as *mut std::ffi::c_void);
             if e != 0 {
                 return Err(rerr("PC_TL", format!("stamp launch: CUDA error {e}")));
             }
