@@ -18,6 +18,7 @@ PLANS: dict[str, dict[int | None, str]] = {
     # StC-first dense refreshes, their inputs capped at its entry level (46)
     "vit": {None: "bootstrap_placements/vit_b16_224"},
     "llama_prefill": {128: "bootstrap_placements/llama31_8b_prefill128"},
+    "llama32_prefill": {128: "bootstrap_placements/llama32_3b_prefill128"},
     # one stage (run.py --one-stage), the folded ReLU
     "resnet": {None: "bootstrap_placements/resnet20_folded"},
     # CCMM attention (Gemma's 256 heads as two Llama half-heads, 4-way SinC merge, half pack, causal zeroing)
@@ -30,6 +31,7 @@ PLANS: dict[str, dict[int | None, str]] = {
 WINDOWS: dict[str, list[tuple[int, str]]] = {
     "gpt2_decode": [(b, f"bootstrap_placements/gpt2_decode_ctx512_w{b}") for b in (16, 128, 256, 384, 512)],
     "llama_decode": [(b, f"bootstrap_placements/llama31_8b_decode_ctx512_w{b}") for b in (16, 128, 256, 384, 512)],
+    "llama32_decode": [(b, f"bootstrap_placements/llama32_3b_decode_ctx512_w{b}") for b in (16, 128, 256, 384, 512)],
     "gemma2_decode": [(b, f"bootstrap_placements/gemma2_2b_decode_ctx512_w{b}") for b in (16, 128, 256, 384, 512)],
 }
 

@@ -133,6 +133,8 @@ class Model:
 MODELS = {
     "llama31_8b": Model("meta-llama/Llama-3.1-8B", "configs/model/approximation/llama31_8b_n32/configs.json",
                         "llama_decode", "llama_prefill"),
+    "llama32_3b": Model("meta-llama/Llama-3.2-3B-Instruct", "configs/model/approximation/llama32_3b_n32_ctx512/configs.json",
+                        "llama32_decode", "llama32_prefill"),
     "gemma2_2b": Model("google/gemma-2-2b", "configs/model/approximation/gemma2_2b_n32_ctx512/configs.json", "gemma2_decode",
                        "gemma2_prefill"),
 }

@@ -60,5 +60,7 @@ bootstrap_placements/*/programs/
 
 # Llama recordings: not in the repository, recorded by the user (graphs/LLAMA.txt)
 graphs/llama31_8b_*
+# Llama-3.2-3B recordings: likewise (graphs/LLAMA32.txt)
+graphs/llama32_3b_*
 # Gemma-2 recordings: likewise (graphs/GEMMA2.txt)
 graphs/gemma2_2b_*
