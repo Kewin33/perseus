@@ -30,6 +30,8 @@ levers (configs/model/approximation/README.md):
 - `flags`: the softmax's active mask folded into the exp series (`exp_mask_fold` 2, as the act's) and every reciprocal round's scores
   folded into its Goldschmidt recursion, each round's numerator refreshed before its last squaring, the first round
   folded too (`gs_num`, `gs_num_refresh`, `gs_num_first`).
+- `expmask` (not in the default steps): `flags`' first half alone. The prefill's steps: lnf,norms,design,centre,capfold,
+  expmask (its activation fits one series per block itself from the THOR composite, PF_SILU_SINGLE).
 
     python -m perseus.examples.llama.tune --model gemma2_2b --base BASE.json --out OUT.json \\
         [--steps act,lnf,norms,design,centre,capfold,spru,flags]
@@ -381,10 +383,11 @@ def tune_spru(cfg: dict, log=print):
     log(f"[spru] {n} block norm sites from one 1-slot refresh")
 
 
-def tune_flags(cfg: dict, log=print):
+def tune_flags(cfg: dict, keys=tuple(SOFTMAX_FLAGS), log=print):
+    flags = {k: SOFTMAX_FLAGS[k] for k in keys}
     for j in cfg["softmax"].values():
-        j.update(SOFTMAX_FLAGS)
-    log(f"[flags] softmax {SOFTMAX_FLAGS} on {len(cfg['softmax'])} layers")
+        j.update(flags)
+    log(f"[flags] softmax {flags} on {len(cfg['softmax'])} layers")
 
 
 def main(argv=None):
@@ -422,8 +425,10 @@ def main(argv=None):
             tune_spru(cfg)
         elif s == "flags":
             tune_flags(cfg)
+        elif s == "expmask":
+            tune_flags(cfg, ("exp_mask_fold",))
         else:
-            sys.exit(f"tune: no step {s!r} (act, lnf, norms, design, centre, capfold, spru, flags)")
+            sys.exit(f"tune: no step {s!r} (act, lnf, norms, design, centre, capfold, spru, flags, expmask)")
     cfg.setdefault("meta", {})["tune"] = {"steps": steps, "kc_max": a.kc_max, "base": os.path.basename(a.base)}
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w") as f:

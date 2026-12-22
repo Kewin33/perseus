@@ -123,6 +123,7 @@ def main(argv=None):
     ap.add_argument("--texts", nargs="+", default=None, metavar="TOKENS.npy",
                     help="512-token windows the magnitudes are read on (default: OpenWebText window 0)")
     ap.add_argument("--positions", default=None, help="capture: only these positions (default: every window's)")
+    ap.add_argument("--missing", action="store_true", help="capture: only what no finished recording exists of")
     ap.add_argument("--jobs", type=int, default=3, help="position captures at a time")
     ap.add_argument("--threads", type=int, default=16, help="OMP threads per capture")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
@@ -180,7 +181,8 @@ def main(argv=None):
             if only - set(pos):
                 sys.exit(f"[windows] --positions {sorted(only - set(pos))}: not window positions {pos}")
             pos = [p for p in pos if p in only]
-        todo = [(p, t) for t in range(ntexts) for p in pos]
+        done = lambda p, t: graphs / capture_dir(name, p, t) / ".done"      # written once a recording is complete
+        todo = [(p, t) for t in range(ntexts) for p in pos if not (a.missing and done(p, t).exists())]
 
         def capture(p, t):
             out = capture_dir(name, p, t)
@@ -194,6 +196,7 @@ def main(argv=None):
                     logs / f"{out}_mags.log", cpu)
             else:
                 run([*decode, "--tokens", str(p), "--plain-prefix", str(p)], logs / f"{out}.log", cpu)
+            done(p, t).touch()
 
         with cf.ThreadPoolExecutor(a.jobs) as ex:
             list(ex.map(lambda x: capture(*x), todo))

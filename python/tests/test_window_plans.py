@@ -27,7 +27,13 @@ def repo(tmp_path, monkeypatch):
     monkeypatch.setattr(hf, "NAME", hf.NAME)
     monkeypatch.setattr(hf, "config", lambda: CONFIG)
     cmds = []
-    monkeypatch.setattr(wp, "run", lambda cmd, log, env=None: cmds.append((cmd, Path(log).name)))
+
+    def run(cmd, log, env=None):
+        cmds.append((cmd, Path(log).name))
+        if "--capture" in cmd:
+            Path(_arg(cmd, "--capture")).mkdir()
+
+    monkeypatch.setattr(wp, "run", run)
     for n, name in ((512, "a"), (512, "b"), (300, "short")):
         np.save(tmp_path / f"{name}.npy", np.arange(n))
     return tmp_path, cmds
@@ -59,6 +65,20 @@ def test_positions_and_texts_are_checked(repo):
         wp.main(["--model", "gemma2_2b", "--stage", "capture", "--texts", str(d / "a.npy"), str(d / "short.npy")])
     wp.main(["--model", "gemma2_2b", "--stage", "capture", "--windows", "16", "--positions", "15", "--texts", str(d / "short.npy")])
     assert [log for _, log in cmds] == ["gemma2_2b_decode_ctx512_p15.log"]
+
+
+def test_missing_records_the_rest(repo):
+    d, cmds = repo
+    args = ["--model", "gemma2_2b", "--stage", "capture", "--jobs", "1", "--texts", str(d / "a.npy"), str(d / "b.npy")]
+    n = "gemma2_2b_decode_ctx512"
+    wp.main([*args, "--positions", "8"])
+    (d / "graphs" / f"{n}_p15").mkdir()                        # a recording that stopped half way: no .done
+    del cmds[:]
+    wp.main([*args, "--positions", "8,15", "--missing"])
+    assert [log for _, log in cmds] == [f"{n}_p15.log", f"{n}_p15_t1.log"]
+    del cmds[:]
+    wp.main([*args, "--positions", "8"])                       # without --missing a recording is made again
+    assert [log for _, log in cmds] == [f"{n}_p8.log", f"{n}_p8_t1.log"]
 
 
 def _graph(d, name, ops):

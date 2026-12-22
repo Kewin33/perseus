@@ -241,7 +241,7 @@ def main(argv=None):
     import signal
     faulthandler.register(signal.SIGUSR1, all_threads=True)    # kill -USR1 <pid>: a stack dump
 
-    busy = None if a.fake else gpu_busy(a.device)
+    busy = None if a.fake or a.cpu else gpu_busy(a.device)
     if busy and not a.force:
         print(f"GPU {a.device} has other processes: {busy}; refusing (use --force)", file=sys.stderr)
         return 2
@@ -261,7 +261,7 @@ def main(argv=None):
     dev = env.gpt2_env.physical_device(a.device)
     if os.environ.get("PC_REMOTE_DEVICE"):   # the remote refresh device (an ordinal after `dev`) stays visible
         dev = ",".join([dev] + [d for d in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if d.strip() and d.strip() != dev])
-    os.environ["CUDA_VISIBLE_DEVICES"] = "" if a.fake else dev
+    os.environ["CUDA_VISIBLE_DEVICES"] = "" if a.fake or a.cpu else dev
     if not a.fake:
         gt = hf.oracle_logits(toks, cache)   # before the session: the fp32 model needs the GPU
     else:   # the fake's approximation error: against a cached oracle, or one --fake-kl computes on the CPU

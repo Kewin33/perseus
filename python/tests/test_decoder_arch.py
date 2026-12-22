@@ -271,6 +271,13 @@ def test_registry():
         A.arch_of({"model_type": "mistral", "hidden_size": 8, "num_attention_heads": 2})
 
 
+def test_registry_defaults():
+    """Every registered model has its window plans and its prefill plan among the examples' defaults."""
+    from perseus.examples.defaults import PLANS, WINDOWS
+    for alias, m in A.MODELS.items():
+        assert m.windows in WINDOWS and m.prefill in PLANS, alias
+
+
 def test_q_pad_heads():
     from perseus.impl.layout import Dims
     llama = A.model_dims({"model_type": "llama", "hidden_size": 4096, "intermediate_size": 14336,

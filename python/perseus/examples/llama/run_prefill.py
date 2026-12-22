@@ -161,7 +161,8 @@ def main(argv=None, results=None):
     from perseus.examples.gpt2.run_decode import gpu_busy
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokens", type=int, default=16, help="prompt positions after the BOS prefix")
-    ap.add_argument("--window", default="0")
+    ap.add_argument("--window", default="0", help="openwebtext window index (or a .npy of token ids)")
+    ap.add_argument("--model", default=None, help="arch.MODELS alias or HF name (default: $PERSEUS_DECODER)")
     ap.add_argument("--seq", type=int, default=128, help="window length (PF_PAGED=1 runs prompts past 128)")
     ap.add_argument("--layers", type=int, default=None)
     ap.add_argument("--device", type=int, default=None,
@@ -208,6 +209,7 @@ def main(argv=None, results=None):
     from perseus.examples.defaults import apply_env, default_plan
     from . import hf
     from .arch import model_entry
+    hf.select(a.model)
     entry = model_entry(hf.NAME)
     apply_env(entry.prefill if entry else "llama_prefill")
     if a.plan is None and not (a.fake or a.capture):
@@ -227,20 +229,25 @@ def main(argv=None, results=None):
                     a.configs = line[len("configs="):].split()[0]
     # prefill K / V stay on the device: a pinned KV arena would only lock host memory
     os.environ.setdefault("KV_ARENA_GB", "0")
-    busy = None if (a.fake or a.compile_only) else gpu_busy(a.device)
+    busy = None if (a.fake or a.cpu or a.compile_only) else gpu_busy(a.device)
     if busy and not a.force:
         print(f"GPU {a.device} has other processes: {busy}; refusing (use --force)", file=sys.stderr)
         return 2
     from . import env, hf
     from . import weights as W
     from .config import load_configs
-    toks = hf.text_windows(int(a.window) + 1, a.seq)[int(a.window)][:a.tokens + 1]
+    if a.window.endswith(".npy"):
+        toks = np.load(a.window)
+        toks = (toks if toks.ndim == 1 else toks[0])[:a.tokens + 1]
+    else:
+        toks = hf.text_windows(int(a.window) + 1, a.seq)[int(a.window)][:a.tokens + 1]
     store = W.SafetensorsStore(hf.NAME)
     cache = os.path.join(os.environ.get("HF_HOME", "."), "perseus", "llama_oracle",
                          f"{store.fingerprint()}_{abs(hash(tuple(int(t) for t in toks))) % 10**12}.npy")
-    if a.fake:
+    if a.fake or a.cpu:
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    gt = None if a.fake and not a.fake_kl else hf.oracle_logits(toks, cache, device="cpu" if a.fake else "cuda")
+    gt = None if a.compile_only or (a.fake and not a.fake_kl) else \
+        hf.oracle_logits(toks, cache, device="cpu" if a.fake or a.cpu else "cuda")
     # the prefill keeps the host wait on device-encoded plaintexts that FIDESlib f12c06e restored for this path;
     # the decode runs without it (FIDESLIB_ENCODE_NOSYNC default 1). --set FIDESLIB_ENCODE_NOSYNC=1 overrides.
     over = {"FIDESLIB_ENCODE_NOSYNC": "0", **env.plan_runtime(a.plan, "n32"), "LLAMA_PACKING": "cachemir_complex",
@@ -434,6 +441,10 @@ def main(argv=None, results=None):
           f"bts={int(inf.fhe.total_bootstraps)} top1={out.get('top1')}/{n_rep} "
           f"medianKL={out.get('medianKL', float('nan')):.4g} maxKL={out.get('maxKL', float('nan')):.4g} "
           f"free={rec.get('free_gb')}GB", flush=True)
+    if a.capture and pcmm:                 # the linears' stamps for the planner (PF_PCMM_STAMPS_OUT -> PLAN_PCMM_STAMPS)
+        from perseus.impl.pcmm import PcmmLinear, session_specs
+        session_specs([w for b in range(model.n_layers) for w in model.pcmm_weights(b).values()
+                       if isinstance(w, PcmmLinear)], model.blocks.t)
     if a.profile and hasattr(model.rt.ops, "report"):
         print("[llama-prefill] time split:\n" + model.rt.ops.report())
         print("[llama-prefill] per step:\n" + model.rt.ops.report_steps(1))

@@ -6,8 +6,8 @@ recipe that regenerates it: the recorded forward pass it was computed from (`gra
 `graphs/`, same name as the plan), the planner settings (`recipe=`), the runtime switches the plan
 was cut for (`runtime=`, applied by `--plan`) and the approximation configs (`configs=`).
 `python/tests/test_paper_plans.py` replans every directory below from those lines and checks that the
-result is identical to the committed files. The Llama and Gemma-2 recordings are not in the repository (`graphs/LLAMA.txt`
-and `graphs/GEMMA2.txt` list them and how to record them).
+result is identical to the committed files. The decoders' recordings (Llama, Gemma-2, ...) are not in the repository (the
+notes `graphs/*.txt` list them and how to record them).
 
 ## Result plans
 
