@@ -5,11 +5,14 @@ attention block tH, this model's configs, then the recordings and plans graphs/L
     python -m perseus.examples.llama.window_plans --model gemma2_2b                # derive, capture, merge, plan
     python -m perseus.examples.llama.window_plans --model gemma2_2b --stage plan   # re-plan from the recordings
     python -m perseus.examples.llama.window_plans --model gemma2_2b --windows 512 --name NAME --configs CFG  # a variant
+    python -m perseus.examples.llama.window_plans --model M --texts web.npy calls.npy    # magnitudes over two texts
+    python -m perseus.examples.llama.window_plans --model M --stage capture --positions 64,127   # one machine's share
 
 Stages: `derive` writes bootstrap_placements/<alias>_decode_ctx512_w<B>/PLAN_CMD.txt; `capture` records the structure
 at position 1 (magnitudes from the fake's tape, capture_mags) and captures every window position from a plain prefix
-(--jobs at a time, ~35 GB each for Gemma-2-2B); `merge` builds graphs/<alias>_decode_ctx512_w<B>
-(scripts/utils/merge_window_mags.py); `plan` runs scripts/make_plans.sh on each window (its recipe, stages, rd= pass).
+(--jobs at a time, ~35 GB each for Gemma-2-2B; --positions: only these, a recording split over machines), on every text
+of --texts (the first one's under graphs/<name>_p<P>, the i-th further one's under <name>_p<P>_t<i>); `merge` builds graphs/<alias>_decode_ctx512_w<B>
+(scripts/utils/merge_window_mags.py: a value takes the largest of its window's captures); `plan` runs scripts/make_plans.sh on each window (its recipe, stages, rd= pass).
 """
 from __future__ import annotations
 
@@ -74,7 +77,12 @@ def step_ops(graph_json):
     return out
 
 
-def check_steps(graphs, name, positions):
+def capture_dir(name, p, text=0):
+    """The recording of position p on --texts' entry `text`."""
+    return f"{name}_p{p}" + (f"_t{text}" if text else "")
+
+
+def check_steps(graphs, name, positions, texts=1):
     """Every block's op lists outside the shape-named steps agree between the position-1 recording and each window
     position's: a plan made on one binds at all (else the device compile fails on a shifted name)."""
     import glob
@@ -83,14 +91,14 @@ def check_steps(graphs, name, positions):
     for gj in sorted(glob.glob(str(ref / "block_*" / "graph.json"))):
         blk = os.path.basename(os.path.dirname(gj))
         a = step_ops(gj)
-        for p in positions:
-            other = graphs / f"{name}_p{p}" / blk / "graph.json"
-            if p == 1 or not other.exists():
+        for p, t in [(p, t) for t in range(texts) for p in positions]:
+            other = graphs / capture_dir(name, p, t) / blk / "graph.json"
+            if (p, t) == (1, 0) or not other.exists():
                 continue
             b = step_ops(str(other))
             for st in sorted(set(a) | set(b)):
                 if a.get(st) != b.get(st):
-                    bad.append(f"{blk} {st}: p1 {len(a.get(st, []))} ops, p{p} {len(b.get(st, []))}")
+                    bad.append(f"{blk} {st}: p1 {len(a.get(st, []))} ops, {capture_dir('', p, t)[1:]} {len(b.get(st, []))}")
     if bad:
         sys.exit("[windows] op lists differ across positions (a plan would not bind):\n  " + "\n  ".join(bad[:12]))
     print(f"[windows] op lists agree across positions {positions}", flush=True)
@@ -112,6 +120,9 @@ def main(argv=None):
     ap.add_argument("--configs", default=None, help="the windows' config (default: the model's, arch.MODELS)")
     ap.add_argument("--name", default=None, help="the plans' prefix (default <alias>_decode_ctx512)")
     ap.add_argument("--windows", default=None, help="bounds to build (default all: 16,128,256,384,512)")
+    ap.add_argument("--texts", nargs="+", default=None, metavar="TOKENS.npy",
+                    help="512-token windows the magnitudes are read on (default: OpenWebText window 0)")
+    ap.add_argument("--positions", default=None, help="capture: only these positions (default: every window's)")
     ap.add_argument("--jobs", type=int, default=3, help="position captures at a time")
     ap.add_argument("--threads", type=int, default=16, help="OMP threads per capture")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
@@ -140,8 +151,11 @@ def main(argv=None):
     logs.mkdir(parents=True, exist_ok=True)
     py = os.environ.get("PYTHON", sys.executable)
     rt = ["--set", "CORRECTION_FACTOR=6"] + [x for kv in runtime.split() for x in ("--set", kv)]
-    common = ["--model", a.model, "--configs", configs, "--window", str(graphs / f"{name}_w0.npy"),
-              "--window-tokens", "512"]
+    ntexts = len(a.texts) if a.texts else 1
+
+    def common(t):
+        return ["--model", a.model, "--configs", configs, "--window", str(graphs / f"{name}_w{t}.npy")]
+
     cpu = {"CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": str(a.threads)}
 
     if a.stage in ("all", "derive"):
@@ -156,25 +170,38 @@ def main(argv=None):
     if a.stage in ("all", "capture"):
         import numpy as np
         graphs.mkdir(exist_ok=True)
-        np.save(graphs / f"{name}_w0.npy", hf.text_windows(1, 512)[0])
-        p1 = str(graphs / f"{name}_p1")
-        # a capture keeps any block it already holds (fakecap: the first position wins): a stale recording goes first
-        for p in [1] + sorted({p for ps in wins.values() for p in ps if p > 1}):
-            shutil.rmtree(graphs / f"{name}_p{p}", ignore_errors=True)
-        run([py, "-m", "perseus.examples.llama.run_decode", "--fake", "--tokens", "1", "--capture", p1,
-             "--structure-only", *common, *rt], logs / f"{name}_p1.log", cpu)
-        run([py, "-m", "perseus.examples.llama.capture_mags", p1, "--model", a.model, "--configs", configs,
-             "--window", str(graphs / f"{name}_w0.npy"), *rt], logs / f"{name}_p1_mags.log", cpu)
-        pos = sorted({p for ps in wins.values() for p in ps if p > 1})
+        for t, w in enumerate([np.load(x)[:512] for x in a.texts] if a.texts else [hf.text_windows(1, 512)[0]]):
+            if len(w) < max(max(ps) for ps in wins.values()) + 1:
+                sys.exit(f"[windows] {a.texts[t]}: {len(w)} tokens do not reach the last window position")
+            np.save(graphs / f"{name}_w{t}.npy", w)
+        pos = sorted({p for ps in wins.values() for p in ps})
+        if a.positions:
+            only = set(map(int, a.positions.split(",")))
+            if only - set(pos):
+                sys.exit(f"[windows] --positions {sorted(only - set(pos))}: not window positions {pos}")
+            pos = [p for p in pos if p in only]
+        todo = [(p, t) for t in range(ntexts) for p in pos]
+
+        def capture(p, t):
+            out = capture_dir(name, p, t)
+            # a capture keeps any block it already holds (fakecap: the first position wins): a stale recording goes first
+            shutil.rmtree(graphs / out, ignore_errors=True)
+            decode = [py, "-m", "perseus.examples.llama.run_decode", "--fake", "--window-tokens", "512", "--capture",
+                      str(graphs / out), *common(t), *rt]
+            if p == 1:                                                  # the structure, its magnitudes from the tape
+                run([*decode, "--tokens", "1", "--structure-only"], logs / f"{out}.log", cpu)
+                run([py, "-m", "perseus.examples.llama.capture_mags", str(graphs / out), *common(t), *rt],
+                    logs / f"{out}_mags.log", cpu)
+            else:
+                run([*decode, "--tokens", str(p), "--plain-prefix", str(p)], logs / f"{out}.log", cpu)
+
         with cf.ThreadPoolExecutor(a.jobs) as ex:
-            list(ex.map(lambda p: run([py, "-m", "perseus.examples.llama.run_decode", "--fake", "--tokens", str(p),
-                                       "--plain-prefix", str(p), "--capture", str(graphs / f"{name}_p{p}"),
-                                       *common, *rt], logs / f"{name}_p{p}.log", cpu), pos))
+            list(ex.map(lambda x: capture(*x), todo))
 
     if a.stage in ("all", "merge"):
-        check_steps(graphs, name, sorted({p for ps in wins.values() for p in ps}))
+        check_steps(graphs, name, sorted({p for ps in wins.values() for p in ps}), ntexts)
         for b, ps in wins.items():
-            caps = [str(graphs / f"{name}_p{p}") for p in ps]
+            caps = [str(graphs / capture_dir(name, p, t)) for t in range(ntexts) for p in ps]
             shutil.rmtree(graphs / f"{name}_w{b}", ignore_errors=True)     # the merge refuses an existing window
             run([py, str(REPO / "scripts" / "utils" / "merge_window_mags.py"), str(graphs / f"{name}_p1"),
                  str(graphs / f"{name}_w{b}"), "--win", *caps, "--all", *caps, "--lo", "--periods", *caps],
