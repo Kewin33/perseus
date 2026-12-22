@@ -1,0 +1,22 @@
+# The Ministral-3-3B-Instruct recordings its plans are computed from: not in the repository (several GB), recorded on the
+# numpy twin (CPU only; the weights from HuggingFace, mistralai/Ministral-3-3B-Instruct-2512-BF16). Only re-planning reads them
+# (scripts/make_plans.sh, python/tests/test_paper_plans.py); the plans they made are in bootstrap_placements/ (same names).
+# The plans are compiled at the positions they serve (run_decode, run_prefill --compile-only); no encrypted run of this
+# model has been measured yet.
+# Every value's magnitude is the larger one of two texts, web.npy and calls.npy: windows 0 and 73 of the calibration pool
+#   python -m perseus.examples.llama.pool --model ministral3_3b --T 512 --out POOL.npy
+# (web text; a tool call in the model's own template, its 511 tokens followed by the start of the next user turn up to 512).
+# The decode windows, derived from Llama-3.1-8B's, recorded, merged and planned:
+#   python -m perseus.examples.llama.window_plans --model ministral3_3b --texts web.npy calls.npy --set LLAMA_LMHEAD_BOTTOM=1 \
+#       --set LLAMA_MLP_SPLIT=2 [--stage derive|capture|merge|plan] [--positions 64,127 --missing] [--jobs 3]
+#   window positions: w16 1, 8, 15; w128 16, 64, 127; w256 128, 192, 255; w384 256, 320, 383; w512 384, 448, 511
+#   (~2 min and up to 20 GB per position and text; planning 11 to 15 min per window on one core)
+# The prefill, derived from Llama-3.1-8B's, its linears' ranges over the pool:
+#   python -m perseus.examples.llama.prefill_plan --model ministral3_3b --texts web.npy calls.npy --pool POOL.npy \
+#       [--stage ranges,capture,merge,plan,drops]
+ministral3_3b_decode_ctx512_w16    167 MB  the decode window plan's recording, positions 1-15
+ministral3_3b_decode_ctx512_w128   167 MB  the same, positions 16-127
+ministral3_3b_decode_ctx512_w256   167 MB  the same, positions 128-255
+ministral3_3b_decode_ctx512_w384   167 MB  the same, positions 256-383
+ministral3_3b_decode_ctx512_w512   167 MB  the same, positions 384-511
+ministral3_3b_prefill128           132 MB  the 128-token prefill plan's recording

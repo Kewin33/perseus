@@ -135,6 +135,8 @@ MODELS = {
                         "llama_decode", "llama_prefill"),
     "gemma2_2b": Model("google/gemma-2-2b", "configs/model/approximation/gemma2_2b_n32_ctx512/configs.json", "gemma2_decode",
                        "gemma2_prefill"),
+    "ministral3_3b": Model("mistralai/Ministral-3-3B-Instruct-2512-BF16", "configs/model/approximation/ministral3_3b_n32_ctx512/configs.json",
+                        "ministral3_decode", "ministral3_prefill"),
 }
 
 

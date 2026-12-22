@@ -62,3 +62,5 @@ bootstrap_placements/*/programs/
 graphs/llama31_8b_*
 # Gemma-2 recordings: likewise (graphs/GEMMA2.txt)
 graphs/gemma2_2b_*
+# Ministral-3-3B recordings: likewise (graphs/MINISTRAL3.txt)
+graphs/ministral3_3b_*
