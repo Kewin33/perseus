@@ -20,7 +20,7 @@ import numpy as np
 from perseus.impl import smcheb
 from perseus.impl.config import REF_SINK
 from perseus.impl.ops import NumpyOps
-from perseus.impl.poly import eval_chebyshev, eval_polynomial_ps, goldschmidt_inv_ndf, inv_sqrt_newton_d2
+from perseus.impl.poly import _cheb_trim, eval_polynomial_ps, goldschmidt_inv_ndf, inv_sqrt_newton_d2
 
 from .arch import arch_of
 from .config import LlamaConfigs, load_configs
@@ -29,13 +29,25 @@ _ops = NumpyOps()       # its arithmetic is plain operators: it runs on torch te
 FAMILIES = ("llama", "ministral3")      # one block shape: two RMSNorms, SiLU, no soft-cap
 
 
+def eval_chebyshev(x, coeffs, a, b, eps=None):
+    """poly.eval_chebyshev on a torch tensor (its coefficient trim) by Clenshaw's recurrence: three tensors whatever the
+    degree, where the runtime's schedule keeps every T_k (249 of them on a wide SiLU site)."""
+    import torch
+    c = _cheb_trim(coeffs, eps)
+    y2 = (x * (4.0 / (b - a))).sub_(2.0 * (a + b) / (b - a))              # twice the argument on [-1, 1]
+    p, q = torch.full_like(y2, c[-1] if len(c) > 1 else 0.0), torch.zeros_like(y2)
+    for ck in c[-2:0:-1]:
+        p, q = q.neg_().add_(ck).addcmul_(y2, p), p                       # b_k = c_k + 2y b_{k+1} - b_{k+2}
+    return q.neg_().add_(c[0]).addcmul_(y2, p, value=0.5)
+
+
 def rms_norm_ref(x, cfg, gamma):
     """rms_norm (perseus/impl/norm.py) on the rows of x: c x * inv(c^2 (mean x^2 + eps)), times
     the descaled gamma the next linear carries."""
     c = cfg.center_scale
     xs = c * x
     z = (xs * xs).mean(-1, keepdim=True) + cfg.epsilon * c * c
-    init = eval_chebyshev(_ops, z, cfg.cheb_coeffs, cfg.cheb_lo, cfg.cheb_hi)
+    init = eval_chebyshev(z, cfg.cheb_coeffs, cfg.cheb_lo, cfg.cheb_hi)
     inv = inv_sqrt_newton_d2(_ops, z, init, cfg.cheb_nr_iters, 1.0 / cfg.inv_out_scale ** 2)
     return xs * inv * (gamma * cfg.descale)
 
@@ -45,10 +57,10 @@ def silu_ref(x, cfg):
     series (method chebyshev, the gate's 1/xmax folded): xmax q(x/xmax)."""
     t = x / cfg.xmax
     if cfg.method == "chebyshev":
-        return cfg.xmax * eval_chebyshev(_ops, t, cfg.cheb_coeffs, cfg.cheb_a, cfg.cheb_b, cfg.cheb_eps)
+        return cfg.xmax * eval_chebyshev(t, cfg.cheb_coeffs, cfg.cheb_a, cfg.cheb_b, cfg.cheb_eps)
     if cfg.thor_p1_cheb:            # the Chebyshev basis the kernel evaluates when present
-        p1 = eval_chebyshev(_ops, t, cfg.thor_p1_cheb, cfg.thor_p1_a, cfg.thor_p1_b)
-        g = eval_chebyshev(_ops, p1, cfg.thor_p2_cheb, cfg.thor_p2_a, cfg.thor_p2_b)
+        p1 = eval_chebyshev(t, cfg.thor_p1_cheb, cfg.thor_p1_a, cfg.thor_p1_b)
+        g = eval_chebyshev(p1, cfg.thor_p2_cheb, cfg.thor_p2_a, cfg.thor_p2_b)
     else:
         g = eval_polynomial_ps(_ops, eval_polynomial_ps(_ops, t, cfg.thor_p1), cfg.thor_p2)
     return x * (g + 0.5)
@@ -117,7 +129,7 @@ def softmax_ref(s, valid, cfg, table: RecipTable | None = None):
         s = s - s.gather(-1, first.expand(s.shape[:-1] + (1,)))
     mean = (cfg.clip_hi + cfg.clip_lo) / 2.0
     sf = 2.0 ** (-cfg.log2delta1 - cfg.log2delta2)
-    z = eval_chebyshev(_ops, s - mean, cfg.cheb_coeffs, cfg.cheb_a / sf, cfg.cheb_b / sf)
+    z = eval_chebyshev(s - mean, cfg.cheb_coeffs, cfg.cheb_a / sf, cfg.cheb_b / sf)
     for _ in range(cfg.log2delta1):
         z = z * z
     z = torch.where(valid, z / kc, torch.zeros_like(z))

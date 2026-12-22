@@ -6,8 +6,10 @@ and the approximated plaintext mirror's (stage B, ref.mirrored) on the same prom
                                                [--answers a*.jsonl]      # A alone: the same without --configs
     python -m perseus.examples.llama.bench report run*.jsonl --tasks tasks.jsonl [--bfcl SITE_PACKAGES]
 
-`tasks` fixes the prompts as token ids (the checkpoint's chat template with its native tool format), so the encrypted run
-(stage C) takes the very same ones. `run` generates A's answers, then runs both models over prompt + answer: per answer
+`tasks` fixes the prompts as token ids, so the encrypted run (stage C) takes the very same ones: --prompt template, the
+checkpoint's chat template with its native tool format; --prompt bfcl, BFCL's own system prompt with the calls written
+[name(arg=value), ...]. Llama 3.2 takes the second one, as BFCL's handler for it and Meta's prompt documentation do (its
+chat template is Llama 3.1's: under it the 3B writes every number as a string and fails most tasks). `run` generates A's answers, then runs both models over prompt + answer: per answer
 token the KL(original || mirror) and whether the mirror picks the same token. The mirror's own greedy answer is A's up to
 the first token it picks differently; only from there on it is generated. `report` scores with BFCL's own AST checker
 (bfcl-eval, --bfcl: where it is installed when not importable) and prints one table per checkpoint.
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import copy
 import json
 import os
 import sys
@@ -69,9 +72,34 @@ def bfcl_tasks(data: str, category: str):
              "answer": truth.get(r["id"])} for r in rows]
 
 
+def _no_vendors():
+    """bfcl_eval's model table imports every vendor's client: only the one flag its checker reads is supplied."""
+    name = "bfcl_eval.constants.model_config"
+    if name not in sys.modules:
+        stub = types.ModuleType(name)
+        stub.MODEL_CONFIG_MAPPING = {"m": types.SimpleNamespace(underscore_to_dot=False)}
+        sys.modules[name] = stub
+
+
+def bfcl_prompt(r, site: str | None = None) -> str:
+    """A task as BFCL sends it to a Llama 3 checkpoint (bfcl_eval's LlamaHandler): its system prompt with the functions
+    as it describes them, the plain header format without the chat template's dates."""
+    if site and site not in sys.path:
+        sys.path.append(site)
+    _no_vendors()
+    from bfcl_eval.model_handler.utils import system_prompt_pre_processing_chat_model
+    from bfcl_eval.utils import add_language_specific_hint_to_function_doc
+    e = add_language_specific_hint_to_function_doc([{"id": r["id"], "function": copy.deepcopy(r["functions"])}])[0]
+    msgs = system_prompt_pre_processing_chat_model(copy.deepcopy(r["messages"]), e["function"], r["id"])
+    return "<|begin_of_text|>" + "".join(f"<|start_header_id|>{m['role']}<|end_header_id|>\n\n{m['content'].strip()}<|eot_id|>"
+                                         for m in msgs) + "<|start_header_id|>assistant<|end_header_id|>\n\n"
+
+
 def make_tasks(a):
     hf.select(a.model)
     tok = hf.tokenizer()
+    if a.prompt == "bfcl" and hf.arch().family != "llama":
+        sys.exit("[bench] --prompt bfcl writes Llama 3's header format")
     out, skipped = [], {}
     for c in a.categories.split(","):
         rows = bfcl_tasks(a.data, c)
@@ -79,8 +107,11 @@ def make_tasks(a):
         n = 0
         for i in order:
             r = rows[int(i)]
-            msgs = r["messages"] if r["messages"][0]["role"] == "system" else [{"role": "system", "content": SYSTEM}] + r["messages"]
-            ids = encode(tok, msgs, [tool(f) for f in r["functions"]], prompt=True)
+            if a.prompt == "bfcl":
+                ids = [int(t) for t in tok(bfcl_prompt(r, a.bfcl), add_special_tokens=False)["input_ids"]]
+            else:
+                msgs = r["messages"] if r["messages"][0]["role"] == "system" else [{"role": "system", "content": SYSTEM}] + r["messages"]
+                ids = encode(tok, msgs, [tool(f) for f in r["functions"]], prompt=True)
             if a.max_prompt and len(ids) > a.max_prompt:
                 skipped[c] = skipped.get(c, 0) + 1
                 continue
@@ -97,6 +128,17 @@ def make_tasks(a):
 
 
 # ── the two models ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+def checkpoint(name, dtype="float32"):
+    """(model, tokenizer, its stop tokens, the padding token)."""
+    import torch
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "16")))
+    hf.select(name)
+    model, tok = hf.load_model(dtype), hf.tokenizer()
+    eos = model.generation_config.eos_token_id
+    eos = {int(e) for e in (eos if isinstance(eos, (list, tuple)) else [eos])} | {tok.eos_token_id}
+    return model, tok, eos, tok.pad_token_id if tok.pad_token_id is not None else min(eos)
+
 
 def _pad(seqs, pad):
     """Left-padded (ids, attention mask, positions)."""
@@ -135,11 +177,58 @@ def answer_logits(model, prompts, answers, pad):
     return [lg[i, keep - 1 - len(a):keep - 1] for i, a in enumerate(answers)]
 
 
-def batches(rows, size, tokens):
-    """Rows by prompt length, at most `size` of them and `tokens` padded prompt tokens in a batch."""
+def follow(model, cfgs, prompts, answers, max_new, eos, pad, dtype="float64", stats=None, area=16e6):
+    """The mirror on stage A's answers, per sequence: the KL(original || mirror) at every answer token, whether the mirror
+    picks the same token, and `b`, A's answer up to and with the first token the mirror picks differently (`open`: it is
+    not the end of the mirror's answer, see `go_on`). Sequences go through in groups of at most `area` = sequences x
+    tokens^2 (the attention scores)."""
+    import torch
+
+    from .ref import kl_rows, mirrored
+    out, groups = [None] * len(prompts), []
+    size = [len(p) + len(x) for p, x in zip(prompts, answers)]
+    for i in sorted(range(len(prompts)), key=size.__getitem__):
+        if groups and (len(groups[-1]) + 1) * size[i] ** 2 <= area:
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    for g in groups:
+        P, X = [prompts[i] for i in g], [answers[i] for i in g]
+        exact = answer_logits(model, P, X, pad)
+        with mirrored(model, cfgs, stats=stats, dtype=dtype):
+            approx = answer_logits(model, P, X, pad)
+        for i, e, m in zip(g, exact, approx):
+            x = torch.as_tensor(answers[i], device=e.device)
+            pick, ok = m.argmax(-1), torch.isfinite(m).all(-1)
+            same = (pick == x) & ok
+            rec = out[i] = {"kl": [round(float(v), 9) for v in kl_rows(e, m).tolist()],
+                            "same": [int(v) for v in same.tolist()],
+                            "self": [int(v) for v in (e.argmax(-1) == x).tolist()],          # A's own rounding
+                            "finite": bool(ok.all()), "b": list(answers[i]), "open": False}
+            if not bool(same.all()):
+                j = int((~same).int().argmax())
+                rec["b"] = answers[i][:j] + [int(pick[j])]
+                rec["open"] = rec["b"][-1] not in eos and len(rec["b"]) < max_new
+    return out
+
+
+def go_on(model, cfgs, prompts, recs, max_new, eos, pad, dtype="float64", stats=None, size=64, tokens=60000):
+    """The mirror's answers that left A's (`follow`'s records, `open`) generated to their end, many in a batch."""
+    from .ref import mirrored
+    rows = [{"prompt": p + r["b"], "rec": r} for p, r in zip(prompts, recs) if r.pop("open")]
+    for g in batches(rows, size, tokens, max_new):
+        n = max_new - min(len(r["rec"]["b"]) for r in g)
+        with mirrored(model, cfgs, stats=stats, dtype=dtype):
+            more = generate(model, [r["prompt"] for r in g], n, eos, pad)
+        for r, x in zip(g, more):
+            r["rec"]["b"] = (r["rec"]["b"] + x)[:max_new]
+
+
+def batches(rows, size, tokens, room=0):
+    """Rows by prompt length, at most `size` of them and `tokens` padded prompt tokens (+ `room` each) in a batch."""
     out = []
     for r in sorted(rows, key=lambda r: len(r["prompt"])):
-        if out and len(out[-1]) < size and (len(out[-1]) + 1) * len(r["prompt"]) <= tokens:
+        if out and len(out[-1]) < size and (len(out[-1]) + 1) * (len(r["prompt"]) + room) <= tokens:
             out[-1].append(r)
         else:
             out.append([r])
@@ -147,22 +236,14 @@ def batches(rows, size, tokens):
 
 
 def run(a):
-    import torch
     from .config import load_configs
-    from .ref import kl_rows, mirrored
-    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "16")))
-    hf.select(a.model)
-    tok = hf.tokenizer()
     rows = [json.loads(x) for x in open(a.tasks)]
     k, n = map(int, a.shard.split("/"))
     done = {json.loads(x)["id"] for x in open(a.out)} if os.path.exists(a.out) else set()
     rows = [r for i, r in enumerate(rows) if i % n == k and r["id"] not in done]
     cfgs = load_configs(a.configs) if a.configs else None
     known = {r["id"]: r["a"] for fn in a.answers for r in map(json.loads, open(fn))}      # stage A of an earlier run
-    model = hf.load_model(a.dtype)
-    eos = model.generation_config.eos_token_id
-    eos = {int(e) for e in (eos if isinstance(eos, (list, tuple)) else [eos])} | {tok.eos_token_id}
-    pad = tok.pad_token_id if tok.pad_token_id is not None else min(eos)
+    model, tok, eos, pad = checkpoint(a.model, a.dtype)
     t0 = time.time()
     with open(a.out, "a") as f:
         for nb, batch in enumerate(bs := batches(rows, a.batch, a.batch_tokens)):
@@ -174,29 +255,11 @@ def run(a):
             recs = [{"id": r["id"], "model": hf.NAME, "prompt_tokens": len(r["prompt"]), "a": x, "a_text": tok.decode(x)}
                     for r, x in zip(batch, A)]
             if cfgs is not None:
-                exact = answer_logits(model, prompts, A, pad)
                 stats = {}
-                with mirrored(model, cfgs, stats=stats, dtype=a.mirror_dtype):
-                    approx = answer_logits(model, prompts, A, pad)
-                    redo = []
-                    for i, (rec, e, m) in enumerate(zip(recs, exact, approx)):
-                        x = torch.as_tensor(A[i], device=e.device)
-                        pick, ok = m.argmax(-1), torch.isfinite(m).all(-1)
-                        same = (pick == x) & ok
-                        rec["kl"] = [round(float(v), 9) for v in kl_rows(e, m).tolist()]
-                        rec["same"] = [int(v) for v in same.tolist()]
-                        rec["self"] = [int(v) for v in (e.argmax(-1) == x).tolist()]     # A's own rounding
-                        rec["finite"] = bool(ok.all())
-                        rec["b"] = list(A[i])
-                        if not bool(same.all()):
-                            j = int((~same).int().argmax())
-                            rec["b"] = A[i][:j] + [int(pick[j])]
-                            if rec["b"][-1] not in eos and len(rec["b"]) < a.max_new:
-                                redo.append(i)
-                    if redo:
-                        more = generate(model, [prompts[i] + recs[i]["b"] for i in redo], a.max_new, eos, pad)
-                        for i, x in zip(redo, more):
-                            recs[i]["b"] = (recs[i]["b"] + x)[:a.max_new]
+                B = follow(model, cfgs, prompts, A, a.max_new, eos, pad, a.mirror_dtype, stats)
+                go_on(model, cfgs, prompts, B, a.max_new, eos, pad, a.mirror_dtype, stats)
+                for rec, b in zip(recs, B):
+                    rec.update(b)
                 for rec in recs:
                     rec["b_text"] = tok.decode(rec["b"])
                 recs[0]["stats"] = stats                    # the batch's counts of values outside the fits
@@ -232,9 +295,49 @@ def _json_stream(text):
     return out
 
 
+def _py_value(v):
+    """An argument of a call written in Python, as BFCL reads it (model_handler.utils.resolve_ast_by_type)."""
+    if isinstance(v, ast.Constant):
+        return "..." if v.value is Ellipsis else v.value
+    if isinstance(v, ast.UnaryOp) and isinstance(v.op, ast.USub) and isinstance(v.operand, ast.Constant):
+        return -v.operand.value
+    if isinstance(v, ast.List):
+        return [_py_value(x) for x in v.elts]
+    if isinstance(v, ast.Tuple):
+        return tuple(_py_value(x) for x in v.elts)
+    if isinstance(v, ast.Dict) and None not in v.keys:
+        return {_py_value(k): _py_value(x) for k, x in zip(v.keys, v.values)}
+    if isinstance(v, ast.Name):
+        return v.id
+    if isinstance(v, ast.Call) and v.keywords:
+        return _py_call(v)
+    return ast.unparse(v)
+
+
+def _py_call(c):
+    """{name: arguments} of a call node (positional arguments are not part of the format: dropped, as BFCL does)."""
+    if not isinstance(c, ast.Call) or any(k.arg is None for k in c.keywords):
+        raise ValueError("not a call")
+    return {ast.unparse(c.func): {k.arg: _py_value(k.value) for k in c.keywords}}
+
+
+def _py_calls(text: str):
+    """[name(arg=value, ...), ...] -> [{name: arguments}]; the brackets may be missing (BFCL adds them)."""
+    text = text.strip("`\n ")
+    text = ("" if text.startswith("[") else "[") + text + ("" if text.endswith("]") else "]")
+    try:
+        body = ast.parse(text, mode="eval").body
+    except (SyntaxError, MemoryError, RecursionError) as e:
+        raise ValueError("no call") from e
+    if not isinstance(body, ast.List) or not body.elts:
+        raise ValueError("no call")
+    return [_py_call(c) for c in body.elts]
+
+
 def parse_calls(text: str):
     """[{name: arguments}] of an answer in either checkpoint's native tool format; ValueError when it is not one.
-    Ministral 3: [TOOL_CALLS]name[ARGS]{...} repeated; Llama 3: {"name": ..., "parameters": {...}} objects."""
+    Ministral 3: [TOOL_CALLS]name[ARGS]{...} repeated; Llama 3: {"name": ..., "parameters": {...}} objects, or
+    [name(arg=value), ...] under BFCL's system prompt."""
     for stop in ("<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "</s>"):
         text = text.split(stop)[0]
     text = text.strip()
@@ -248,8 +351,8 @@ def parse_calls(text: str):
         vals = out
     else:
         text = text.replace("<|python_tag|>", "").strip()
-        if not text or text[0] not in "{[":
-            raise ValueError("no call")
+        if not text or text[0] not in "{[" or text[:1] == "[" and text[1:].lstrip()[:1] not in ("{", "["):
+            return _py_calls(text)
         try:
             vals = _json_stream(text)
         except ValueError:
@@ -289,14 +392,10 @@ def call_valid(calls, functions) -> bool:
 
 
 def ast_checker(site: str | None = None):
-    """BFCL's own checker. Its model table imports every vendor's client: only the one flag it reads is supplied."""
+    """BFCL's own checker."""
     if site and site not in sys.path:
         sys.path.append(site)
-    name = "bfcl_eval.constants.model_config"
-    if name not in sys.modules:
-        stub = types.ModuleType(name)
-        stub.MODEL_CONFIG_MAPPING = {"m": types.SimpleNamespace(underscore_to_dot=False)}
-        sys.modules[name] = stub
+    _no_vendors()
     from bfcl_eval.constants.enums import Language
     from bfcl_eval.eval_checker.ast_eval.ast_checker import ast_checker as check
     return lambda task, calls: bool(check(task["functions"], calls, task["answer"], Language.PYTHON, task["category"],
@@ -374,6 +473,9 @@ def main(argv=None):
     t.add_argument("--data", required=True, help="bfcl_eval/data")
     t.add_argument("--categories", default=",".join(CATEGORIES))
     t.add_argument("--per-category", type=int, default=0, help="a seeded sample of each category (0: all of it)")
+    t.add_argument("--prompt", default="template", choices=("template", "bfcl"), help="the chat template's tool format, or "
+                   "BFCL's own system prompt (Llama 3.2)")
+    t.add_argument("--bfcl", default=None, help="--prompt bfcl: site-packages with bfcl-eval, when not importable")
     t.add_argument("--max-prompt", type=int, default=0, help="leave longer prompts out (counted)")
     t.add_argument("--seed", type=int, default=0)
     r = sub.add_parser("run", help="stages A and B")

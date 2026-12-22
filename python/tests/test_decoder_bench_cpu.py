@@ -4,8 +4,10 @@ band (tune.py, step lnf) on the CPU:
 - both checkpoints' native call formats parse to the calls BFCL's checker takes, anything else does not;
 - `run` on a tiny model: stage A is the model's own greedy answer, stage B the mirror's, whether the answers agree or
   the mirror leaves A's answer half way; an interrupted run resumes;
-- `report` counts what `run` wrote.
+- `report` counts what `run` wrote;
+- the standard benchmarks through lm-eval (lmeval.py): each request once through both models.
 """
+import contextlib
 import json
 import sys
 import types
@@ -21,7 +23,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 torch = pytest.importorskip("torch")
 pytest.importorskip("transformers")
 
-from perseus.examples.llama import bench, hf, ref                     # noqa: E402
+from perseus.examples.llama import bench, hf, lmeval, ref             # noqa: E402
 from test_decoder_mirror_cpu import tiny                              # noqa: E402,F401
 
 FN = [{"name": "geo.area", "description": "d", "parameters": {"type": "dict", "required": ["base"], "properties": {
@@ -148,3 +150,83 @@ def test_final_norm_band():
         s, ops = j["inv_out_scale"], NumpyOps()
         y = inv_sqrt_newton_d2(ops, z, eval_chebyshev(ops, z, j["cheb_coeffs"], j["cheb_lo"], j["cheb_hi"]), j["cheb_nr_iters"], 1 / s ** 2)
         np.testing.assert_allclose(y * np.sqrt(z) / s, 1, atol=2e-5)
+
+
+@pytest.mark.parametrize("text, want", [
+    ("[f(a=1, b='x')]<|eot_id|>", [{"f": {"a": 1, "b": "x"}}]),
+    ("[math.gcd(num1=40, num2=-50), g(x=[1.5, True, None])]<|eot_id|>", [{"math.gcd": {"num1": 40, "num2": -50}}, {"g": {"x": [1.5, True, None]}}]),
+    ("f(a={'k': (1, 2)}, b=name)", [{"f": {"a": {"k": (1, 2)}, "b": "name"}}]),                # BFCL adds the brackets
+    ("```\n[f(a=g(b=2), c=2 + 3)]\n```", [{"f": {"a": {"g": {"b": 2}}, "c": "2 + 3"}}]),
+    ("[f()]", [{"f": {}}]),
+])
+def test_calls_written_in_python(text, want):
+    assert bench.parse_calls(text) == want
+
+
+@pytest.mark.parametrize("text", ["[]<|eot_id|>", "None of the functions can be used.", "[f(a=1), 3]", "[f(**x)]", "f(a=1) and g(b=2)", "None", ""])
+def test_no_call_in_python_format(text):
+    with pytest.raises(ValueError):
+        bench.parse_calls(text)
+
+
+def _lm_requests(toks):
+    ctx = [toks[i, :n].tolist() for i, n in enumerate((9, 14, 6, 11))]
+    return ctx, [(ctx[0], [c]) for c in (20, 21, 22, 23)] + [(ctx[1], [30, 31, 32]), (ctx[1], [30, 33]), (ctx[1], [30, 34])]
+
+
+def test_lm_requests(tiny):                                             # noqa: F811
+    """lm-eval's two request types: both stages' log-likelihoods and greedy answers are the two models' own."""
+    _, m, cfgs, toks = tiny
+    st = lmeval.Stages(m, cfgs, {2}, 0, batch=3, area=900, log=lambda *a, **k: None)
+    ctx, reqs = _lm_requests(toks)
+    got = st.choices(reqs)
+    ans = st.answers([(c, 7) for c in ctx] + [(ctx[0], 3)])
+    for stage in (0, 1):
+        with ref.mirrored(m, cfgs, dtype="float32") if stage else contextlib.nullcontext():
+            for (c, x), r in zip(reqs, got):
+                with torch.no_grad():
+                    lp = m(torch.as_tensor([c + x])).logits[0, len(c) - 1:-1].float().log_softmax(-1)
+                assert abs(r[stage][0] - float(lp.gather(-1, torch.as_tensor(x)[:, None]).sum())) < 1e-3
+                assert r[stage][1] == (lp.argmax(-1).tolist() == x)
+            assert [r[stage] for r in ans] == [_greedy(m, c, 7) for c in ctx] + [_greedy(m, ctx[0], 3)]
+    s = st.summary()
+    assert s["requests"] == 3 + 5 and s["tokens"] == 1 + 3 + 2 + sum(len(a) for a, _ in ans)      # rows shared up to the last token
+    assert s["context"]["within_512_pct"] == 100.0 and s["collapsed"] == 0 and s["kl_max"] < 1e-2
+    n = len(st.kl)
+    assert st.choices(reqs) == got and st.answers([(ctx[0], 3)]) == ans[-1:] and len(st.kl) == n          # each once
+
+
+def test_lm_harness(tiny):                                              # noqa: F811
+    """The lm-eval model over the stages: one BOS, the answers' text cut at the task's stop strings, .stage picks the model."""
+    pytest.importorskip("lm_eval")
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+    _, m, _cfgs, toks = tiny
+    vocab = {"<pad>": 0, "<s>": 1, "</s>": 2, **{f"w{i}": i for i in range(3, 96)}}
+    t = Tokenizer(models.WordLevel(vocab, unk_token="w3"))
+    t.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tok = PreTrainedTokenizerFast(tokenizer_object=t, bos_token="<s>", eos_token="</s>", pad_token="<pad>")
+    st = types.SimpleNamespace(model=m, choices=lambda r: [((-1.0, True), (-2.0, False)) for _ in r],
+                               answers=lambda r: [([20, 21, 22, 2], [20, 23, 2]) for _ in r])
+    lm = lmeval.harness(st, tok)
+    text = "<s> " + " ".join(f"w{i}" for i in toks[0, 1:6])
+    assert lm.ids(text) == toks[0, :6].tolist()
+    with pytest.raises(ValueError, match="one BOS"):
+        lm.ids("<s> " + text)
+    req = [types.SimpleNamespace(args=(text, {"until": ["w22", "zz"], "max_gen_toks": 7}))]
+    pair = [(("", ""), [1, 20], [21])]
+    assert lm.generate_until(req)[0].split() == ["w20", "w21"] and lm._loglikelihood_tokens(pair) == [(-1.0, True)]
+    lm.stage = 1
+    assert lm.generate_until(req)[0].split() == ["w20", "w23"] and lm._loglikelihood_tokens(pair) == [(-2.0, False)]
+
+
+def test_lm_compare():
+    """Scores of both stages side by side, with the documents only one of them gets right (per filter)."""
+    def res(acc, strict):
+        rows = [{"doc_id": i, "filter": "none", "metrics": ["acc"], "acc": v} for i, v in enumerate(acc)]
+        gsm = [{"doc_id": i, "filter": "strict", "metrics": ["exact_match"], "exact_match": v} for i, v in enumerate(strict)]
+        return {"samples": {"q": rows, "g": gsm}, "results": {"q": {"alias": "q", "acc,none": sum(acc) / len(acc), "acc_stderr,none": "N/A"},
+                                                              "g": {"exact_match,strict": sum(strict) / len(strict)}}}
+    out = lmeval.compare(res([1, 0, 1, 1], [0, 1]), res([1, 1, 0, 1], [0, 1]))
+    assert out["q"] == {"a": {"acc,none": 0.75}, "b": {"acc,none": 0.75}, "documents": {"acc": {"n": 4, "only_a": [2], "only_b": [1]}}}
+    assert out["g"]["documents"] == {"exact_match,strict": {"n": 2, "only_a": [], "only_b": []}}

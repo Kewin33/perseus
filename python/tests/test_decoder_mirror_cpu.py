@@ -20,6 +20,8 @@ torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 
 from perseus.examples.gpt2 import ref as gref                         # noqa: E402
+from perseus.impl import poly                                          # noqa: E402
+from perseus.impl.ops import NumpyOps                                  # noqa: E402
 from perseus.examples.llama import hf, ref                            # noqa: E402
 from perseus.examples.llama.config import load_configs                # noqa: E402
 
@@ -35,6 +37,21 @@ MINISTRAL3 = {"model_type": "ministral3", "hidden_size": 48, "intermediate_size"
               "rope_parameters": {"rope_type": "yarn", "type": "yarn", "rope_theta": 1000000.0, "factor": 16.0,
                                   "beta_fast": 32.0, "beta_slow": 1.0, "mscale": 1.0, "mscale_all_dim": 1.0,
                                   "llama_4_scaling_beta": 0.1, "original_max_position_embeddings": 16384}}
+
+
+@pytest.mark.parametrize("deg", [0, 1, 2, 28, 249])
+def test_chebyshev_series(deg):
+    """The mirror's Clenshaw sum is the runtime's series, coefficient trim included."""
+    rng = np.random.default_rng(deg)
+    c = rng.normal(size=deg + 1) * 0.97 ** np.arange(deg + 1)
+    if deg > 2:
+        c[3::7] = 1e-12
+    x = rng.uniform(-3.0, 5.0, 400)
+    want = poly.eval_chebyshev(NumpyOps(), x, c, -3.0, 5.0, 1e-9)
+    x64 = torch.as_tensor(x)
+    assert np.allclose(ref.eval_chebyshev(x64, c, -3.0, 5.0, 1e-9).numpy(), want, rtol=0, atol=1e-11)
+    assert np.array_equal(x64.numpy(), x)                                 # the argument is left alone
+    assert np.allclose(ref.eval_chebyshev(x64.float(), c, -3.0, 5.0, 1e-9).numpy(), want, rtol=0, atol=1e-3)
 
 
 @pytest.mark.parametrize("configs,layer,gs", [("llama31_8b_n32_ctx512_silus", 3, "1"), ("llama31_8b_n32_ctx512_silus", 17, "1"),
