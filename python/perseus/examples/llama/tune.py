@@ -258,13 +258,21 @@ def sink_ranges(model, docs):
 
 
 def tune_centre(cfg: dict, kc_max: int, n_docs: int = 48, tau: float = 4.6, margin: float = 1.25, owt=None,
-                log=print):
+                tokens=None, log=print):
+    """`centre`. `tokens`: a .npy of token windows (BOS first, ragged allowed) in place of the OpenWebText documents,
+    every other one held out: a mix of sources stays the same mix in both halves."""
     from . import hf
     F = _sink_fit()
-    docs = sink_docs(kc_max, 2 * n_docs, owt)
+    if tokens:
+        docs = [[int(t) for t in w[:kc_max]] for w in np.load(tokens, allow_pickle=True)]
+        fit, held, source = docs[::2], docs[1::2], os.path.basename(tokens)
+        n_docs = len(fit)
+    else:
+        docs = sink_docs(kc_max, 2 * n_docs, owt)
+        fit, held, source = docs[:n_docs], docs[n_docs:], None
     model = hf.load_model()
-    hi, lo = sink_ranges(model, docs[:n_docs])
-    ho, _ = sink_ranges(model, docs[n_docs:])
+    hi, lo = sink_ranges(model, fit)
+    ho, _ = sink_ranges(model, held)
     del model
     cap = hf.arch().attn_softcap
     log(f"[centre] {n_docs} documents fitted, {len(docs) - n_docs} held out ({kc_max} tokens); u = "
@@ -277,7 +285,7 @@ def tune_centre(cfg: dict, kc_max: int, n_docs: int = 48, tau: float = 4.6, marg
         over = float(ho[i].max()) > c["clip_hi"]
         keep = over or F.depth(c) >= F.depth(base)
         c["note"] = c["note"].replace("OpenWebText shard 0042 document starts",
-                                      f"OpenWebText shard 0042 document starts ({name0}, fp32"
+                                      f"{source or 'OpenWebText shard 0042 document starts'} ({name0}, fp32"
                                       f"{', after the ' + format(cap, 'g') + ' soft-cap' if cap else ''})")
         if cap:
             c["note"] = c["note"].replace("u = s - s_0", "u = f(s) - f(s_0)")
@@ -367,6 +375,8 @@ def main(argv=None):
     ap.add_argument("--kc-max", type=int, default=512, help="the longest cache the reciprocal counts cover")
     ap.add_argument("--docs", type=int, default=48, help="centre: documents fitted (as many again held out)")
     ap.add_argument("--owt", default=None, help="centre: OpenWebText shard 0042 (default: the HF cache's)")
+    ap.add_argument("--tokens", default=None, help="centre: token windows .npy (ragged allowed) instead of OpenWebText; "
+                    "every other window is held out")
     a = ap.parse_args(argv)
     from . import hf
     hf.select(a.model)
@@ -381,7 +391,7 @@ def main(argv=None):
         elif s == "norms":
             tune_norms(cfg)
         elif s == "centre":
-            tune_centre(cfg, a.kc_max, a.docs, owt=a.owt)
+            tune_centre(cfg, a.kc_max, a.docs, owt=a.owt, tokens=a.tokens)
         elif s == "capfold":
             tune_capfold(cfg)
         elif s == "spru":
