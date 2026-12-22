@@ -49,6 +49,11 @@ class Arch:
         return 1.0 if self.query_scale is None else self.query_scale * math.sqrt(self.head_dim)
 
     @property
+    def plain_block(self) -> bool:
+        """Llama's block: no post norms, no logit soft-cap."""
+        return self.post_norms is None and self.attn_softcap is None
+
+    @property
     def norm_sites(self) -> tuple[str, ...]:
         """A layer's RMSNorm sites (configs.json `norm` keys layers.<b>.<site>): ln1 the attention's input, ln2 the
         MLP's, ln1p / ln2p their outputs' post norms."""

@@ -272,7 +272,7 @@ class LlamaPrefill(LlamaModel):
     def __init__(self, inf, weights, cfgs, **kw):
         kw.setdefault("kv_offload", False)
         super().__init__(inf, weights, cfgs, **kw)
-        if self.arch.family != "llama":
+        if not self.arch.plain_block:
             # the blocked layout's block carries the post norms and the soft-cap (the CCMM path: only folded into the
             # exp's series, SoftmaxCfg.cap_fold; attention_blocked refuses a score map there); paging does not yet
             bad = [k for k, ok in (("PF_LAYOUT=blocked", _layout_blocked()),

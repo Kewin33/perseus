@@ -48,13 +48,15 @@ def _bos(prefixes):
 
 
 def attention_ccmm(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, rope=None, prefixes=None, kv=None, layer=0):
-    """Llama's geometry (4 heads of D per block, 8 KV heads, GQA 4), or the half-head view of d_head = 2 D under GQA 2
-    (Gemma-2: sinc.half_perm; the caller's Q / K / V / O and prefixes in that channel order, Q blocks 0..3)."""
+    """Llama's geometry (4 heads of D per block, 8 KV heads, GQA 4, or 3: Llama-3.2-3B's 24 heads, Q blocks 0..5, the
+    fourth query heads' rows zero and never read back), or the half-head view of d_head = 2 D under GQA 2 (Gemma-2:
+    sinc.half_perm; the caller's Q / K / V / O and prefixes in that channel order, Q blocks 0..3)."""
     ops = rt.ops
     g0 = sub_rt(rt, B, 0)
     half = g0.dims.d_head == 2 * sc.D
     nq = len(Q[0]) if Q else 0
-    if len(Q) != 1 or ch.n_chunks != 2 or B.Kkv != 2 or B.K != 8 or ch.T != 127 or nq != (4 if half else 8):
+    if (len(Q) != 1 or ch.n_chunks != 2 or B.Kkv != 2 or B.K != 8 or ch.T != 127 or nq != 2 * B.G
+            or B.G not in ((2,) if half else (3, 4))):
         raise ValueError("attention_ccmm: one ciphertext pair of BOS + 127 tokens, Llama blocked GQA geometry (or its "
                          "half-head view)")
     eng = cm.engine(rt)

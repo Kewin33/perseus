@@ -495,7 +495,8 @@ def attention_last(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, p: int, rope=None, p
     are every unpadded token): O[0][k] holds p's output on every lane of both halves. Per head group k, q_p on every
     lane times the complex K of chunk pair g (keys of chunk 2g real, chunk 2g + 1 imaginary) is summed over the head
     dimension; the groups' scores share one score ciphertext, keys of chunk c of group k on the blocks of class c K + k
-    (period 2 G K tH over the G chunk pairs), so one softmax serves every head; its key sums run over the chunks and the
+    (period 2 G K tH over the G chunk pairs), so one softmax serves every head (K blocks that do not tile the slots,
+    Llama-3.2-3B's 6: the next power of two, the classes past them empty); its key sums run over the chunks and the
     lanes and return to every lane from the first. P.V pairs each chunk pair's halves as P_2g - i P_2g+1 against V.
     GQA (B.G > 1): query block k reads K / V block k % Kkv. `rope`: K's chunks and q_p take RoPE at their positions;
     `prefixes`: per K / V block, the public (key, value) slot vectors before the prompt, put on the first padding lane;
@@ -574,15 +575,16 @@ def attention_last(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, p: int, rope=None, p
         n_pre = 1
     ks = [k for k in range(B.Ka) if B.group_dims(k).H_real]
     gd = B.group_dims(0)
-    tH, R = gd.tH, 2 * G * B.Ka
+    Ks = B.Ka if (N // gd.tH) % (2 * G * B.Ka) == 0 else 1 << (B.Ka - 1).bit_length()      # head-group classes
+    tH, R = gd.tH, 2 * G * Ks
     if (N // tH) % R:
         raise ValueError(f"attention_last: {2 * G} chunks x {B.Ka} groups do not tile the {N // tH} score blocks")
     pair = (lambda g: (("pair", g, G),)) if G > 1 else (lambda g: ())
     cls = (np.arange(N) // tH) % R
     head = (np.arange(N) % tH) // t
-    valid = head < np.array([B.group_dims(r % B.Ka).H_real for r in range(R)])[cls]
+    valid = head < np.array([B.group_dims(r % Ks).H_real if r % Ks < B.Ka else 0 for r in range(R)])[cls]
     kc = (ch.n_keys if ch.bidir else p + 1) + n_pre
-    valid &= (cls // B.Ka) * t + np.arange(N) % t < kc              # the key on each lane: chunk h, lane i
+    valid &= (cls // Ks) * t + np.arange(N) % t < kc                # the key on each lane: chunk h, lane i
     gscale = 1.0 / math.sqrt(gd.d_head_real)
     T = None
     for k in ks:
@@ -593,7 +595,7 @@ def attention_last(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, p: int, rope=None, p
             q = rope_lanes(sub_rt(rt, B, k), q, rope, [ch.base + p] * t, "bl.last.rope.q")
         for g in range(G):
             s = rotsum(ops, ops.mult(q, K[g][kvb(k)]), tH, N)        # (s_2g + i s_2g+1) / 2 on every block
-            c0, c1 = 2 * g * B.Ka + k, (2 * g + 1) * B.Ka + k
+            c0, c1 = 2 * g * Ks + k, (2 * g + 1) * Ks + k
             gs = gscale * kscale
             m = np.where(cls == c0, gs, 0.0) + np.where(cls == c1, -1j * gs, 0.0)
             s = rt.mult_mask(s, ("bl.last.s", B.nch, k, gs) + pair(g), lambda m=m: m)
@@ -627,8 +629,10 @@ def attention_last(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, p: int, rope=None, p
     for i, r in enumerate(rounds):
         if i:
             Z = ops.square(im_cleanse(ops, Y))
-        D = ops.add(Z, ops.rotate(Z, B.Ka * tH)) if G == 1 else rotsum(ops, Z, B.Ka * tH, R * tH)   # every chunk's keys
+        D = ops.add(Z, ops.rotate(Z, Ks * tH)) if G == 1 else rotsum(ops, Z, Ks * tH, R * tH)       # every chunk's keys
         D = rotsum(ops, D, 1, t)                                   # the key sum on each group's first lane
+        if Ks != B.Ka:          # an empty class sums to 0: a 1 there keeps its reciprocal in range (its Z stays 0)
+            D = rt.add_mask(D, ("bl.last.dfill", B.nch, Ks) + gk, lambda: np.where(cls % Ks < B.Ka, 0.0, 1.0))
         a, b, iters = r[0] * r[3], r[1] * r[3] * r[3], r[2]
         cv = None if not cheb else ([[r[4][0][j]] * t for j in range(iters - 1)], [r[4][1]] * t)
         # seeds on the first lane only: the reciprocal is zero elsewhere, and the ladder spreads it to every lane
@@ -642,7 +646,7 @@ def attention_last(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, p: int, rope=None, p
             continue
         acc = None
         for g in range(G):
-            m = np.where(cls == 2 * g * B.Ka + k, 1.0, 0.0) + np.where(cls == (2 * g + 1) * B.Ka + k, -1j, 0.0)
+            m = np.where(cls == 2 * g * Ks + k, 1.0, 0.0) + np.where(cls == (2 * g + 1) * Ks + k, -1j, 0.0)
             pc = rotsum(ops, rt.mult_mask(Y, ("bl.last.pv", B.nch, k) + pair(g), lambda m=m: m), tH, R * tH)
             pv = ops.mult(pc, V[g][kvb(k)])                                # (P_2g - i P_2g+1) (V_2g + i V_2g+1)
             acc = pv if acc is None else ops.add(acc, pv)

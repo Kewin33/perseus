@@ -159,7 +159,9 @@ def attention_paged(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, page: int, store: l
                     kv=None, layer=0, final=False):
     """`store`: this layer's [(K operands, V operands)] of the pages before `page`; this page's are appended."""
     ops, p = rt.ops, page
-    if len(Q) != 1 or ch.n_chunks != 2 or B.Kkv != 2 or B.K != 8 or ch.T != page_tokens(p):
+    nq = len(Q[0]) if Q else 0          # 8 query blocks, or 6 (GQA 3: attention_ccmm)
+    if (len(Q) != 1 or ch.n_chunks != 2 or B.Kkv != 2 or B.K != 8 or ch.T != page_tokens(p) or nq != 2 * B.G
+            or B.G not in (3, 4)):
         raise ValueError("attention_paged: one ciphertext pair per page, Llama blocked GQA geometry")
     if not UNPACK_FOLD:
         raise ValueError("attention_paged needs PF_SM_UNPACK_FOLD=1")
@@ -345,5 +347,5 @@ def attention_paged(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, page: int, store: l
                 Oj = eng.apply(pj, store[j][1], b_transposed=False, amax=1.5, bmax=VMAX, shift=SHIFT_PV, site=f"pv{layer}",
                                merge=merge)
                 O = _acc(rt, O, Oj)
-        out = sc.from_sinc_q_merged(rt, O, cm.w_slots(eng.w)) if merge else sc.from_sinc_q(rt, O)
+        out = sc.from_sinc_q_merged(rt, O, cm.w_slots(eng.w), nq) if merge else sc.from_sinc_q(rt, O, nq)
     return [out]
