@@ -216,6 +216,8 @@ def main(argv=None):
     toks = [np.asarray(x, dtype=np.int64) for x in toks[:a.nseq]] if ragged else toks[:a.nseq, :a.T]
     T_max = max(len(x) for x in toks) if ragged else int(toks.shape[1])
     model = hf.load_model(device=a.device)
+    if getattr(model.model.rotary_emb, "attention_scaling", 1.0) != 1.0:
+        raise SystemExit("calibrate: this checkpoint's rope scales cos / sin (attention_scaling != 1); the runtime does not")
     cfg = model.config
     ar = hf.arch()
     L = cfg.num_hidden_layers

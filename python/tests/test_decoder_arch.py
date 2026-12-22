@@ -3,8 +3,11 @@
 - the slot cache's builder is pinned: the matrices and slot vectors of a tiny Llama and a tiny Gemma-2 hash to golden
   values, so an edit that changes what a cached slot vector holds fails here until weights.BUILDER_VERSION is bumped
   with the goldens (the Llama golden is the pre-Arch builder's output: the Llama caches on disk stay valid);
-- the plaintext BOS prefix (prefix.bos_kv) matches the HF model's K / V at position 0 for both families;
-- the layouts: Llama-3-8B's Dims as before the Arch, Gemma-2-2B's 16 head slots of 256;
+- the plaintext BOS prefix (prefix.bos_kv) matches the HF model's K / V at position 0 for every family;
+- the layouts: Llama-3-8B's Dims as before the Arch, Gemma-2-2B's 16 head slots of 256, Llama-3.2-3B's 24 heads in 32
+  slots of 128, Ministral-3-3B's 32 heads (wider together than its hidden);
+- a multimodal checkpoint (Mistral 3) runs as its text model: its config, its tensors under their prefix;
+- the folded, padded, head-interleaved matrices of the 3B geometries compute the HF model's projections;
 - Q on K's padding heads: the packed fused linear is K + iV with Q's heads moved onto K's zero padding heads.
 """
 import hashlib
@@ -31,6 +34,18 @@ GEMMA2 = {"model_type": "gemma2", "hidden_size": 24, "intermediate_size": 40, "n
           "bos_token_id": 2, "tie_word_embeddings": True, "rope_theta": 10000.0, "max_position_embeddings": 64,
           "query_pre_attn_scalar": 16, "attn_logit_softcapping": 50.0, "final_logit_softcapping": 30.0,
           "sliding_window": 32, "hidden_activation": "gelu_pytorch_tanh"}
+
+# three query heads per KV head, 6 heads in 8 head slots of 8 (Llama-3.2-3B: 24 in 32 of 128)
+LLAMA32 = {"model_type": "llama", "hidden_size": 48, "intermediate_size": 128, "num_attention_heads": 6,
+           "num_key_value_heads": 2, "head_dim": 8, "num_hidden_layers": 2, "vocab_size": 64, "rms_norm_eps": 1e-5,
+           "bos_token_id": 1, "tie_word_embeddings": True, "rope_theta": 500000.0, "max_position_embeddings": 64}
+# 8 heads of 8 on a hidden of 48 (Ministral-3-3B: 32 of 128 on 3072), the text model of a multimodal checkpoint
+MINISTRAL3 = {"model_type": "ministral3", "hidden_size": 48, "intermediate_size": 144, "num_attention_heads": 8,
+              "num_key_value_heads": 2, "head_dim": 8, "num_hidden_layers": 2, "vocab_size": 64, "rms_norm_eps": 1e-5,
+              "tie_word_embeddings": True, "sliding_window": None, "max_position_embeddings": 262144,
+              "rope_parameters": {"rope_type": "yarn", "type": "yarn", "rope_theta": 1000000.0, "factor": 16.0,
+                                  "beta_fast": 32.0, "beta_slow": 1.0, "mscale": 1.0, "mscale_all_dim": 1.0,
+                                  "llama_4_scaling_beta": 0.1, "original_max_position_embeddings": 16384}}
 
 # sha256[:16] of the tiny checkpoints' block matrices and slot vectors (see the module docstring before editing).
 # gemma2 with Q on K's padding heads (weights.q_pad_heads, the default: 2 heads in 4 slots) caches one entry "kvq" in
@@ -68,7 +83,12 @@ def _tensors(c):
 
 def _checkpoint(tmp_path, c):
     from safetensors.numpy import save_file
-    save_file(_tensors(c), str(tmp_path / "model.safetensors"))
+    t = _tensors(c)
+    if c["model_type"] == "ministral3":      # as the hub has it: the text model inside Mistral 3
+        t = {A.TEXT_PREFIX + k: v for k, v in t.items()} | {"vision_tower.ln_pre.weight": np.zeros(4, np.float32)}
+        (tmp_path / "generation_config.json").write_text(json.dumps({"bos_token_id": 1, "eos_token_id": 2}))
+        c = {"model_type": "mistral3", "text_config": c, "vision_config": {"model_type": "pixtral"}}
+    save_file(t, str(tmp_path / "model.safetensors"))
     (tmp_path / "config.json").write_text(json.dumps(c))
     return W.SafetensorsStore(str(tmp_path))
 
@@ -138,12 +158,82 @@ def test_dims():
     assert (g.hid, g.dim, g.H, g.H_real, g.E, g.E_real) == (4096, 2304, 16, 8, 16384, 9216)
     assert (g.tH, g.d_head, g.d_head_real) == (128, 256, 256)
     assert A.arch_of(gemma2b).q_fold == 1.0
+    llama3b = {"model_type": "llama", "hidden_size": 3072, "intermediate_size": 8192, "num_attention_heads": 24,
+               "num_key_value_heads": 8, "head_dim": 128, "tie_word_embeddings": True}
+    s = A.model_dims(llama3b)
+    assert (s.hid, s.dim, s.H, s.H_real, s.E, s.E_real) == (4096, 3072, 32, 24, 8192, 8192)
+    assert (s.tH, s.d_head, s.d_head_real) == (256, 128, 128) and A.arch_of(llama3b).tied
+    ministral = {"model_type": "mistral3", "text_config": {
+        "model_type": "ministral3", "hidden_size": 3072, "intermediate_size": 9216, "num_attention_heads": 32,
+        "num_key_value_heads": 8, "head_dim": 128, "tie_word_embeddings": True, "sliding_window": None}}
+    m = A.model_dims(ministral)
+    assert (m.hid, m.dim, m.H, m.H_real, m.E, m.E_real) == (4096, 3072, 32, 32, 16384, 9216)
+    assert (m.tH, m.d_head, m.d_head_real) == (256, 128, 128)
+    a = A.arch_of(ministral)
+    assert (a.family, a.act, a.act_step, a.norm_sites, a.tied) == ("ministral3", "silu", "silu", ("ln1", "ln2"), True)
+    with pytest.raises(ValueError):
+        A.arch_of({**ministral["text_config"], "sliding_window": 4096})
+
+
+def test_text_config():
+    flat = {"model_type": "llama", "hidden_size": 8}
+    assert A.text_config(flat, {"bos_token_id": 5}) is flat              # the slot caches key on a flat config as it is
+    outer = {"model_type": "mistral3", "text_config": {"model_type": "ministral3", "hidden_size": 8, "bos_token_id": None},
+             "eos_token_id": 9}
+    got = A.text_config(outer, {"bos_token_id": 1, "eos_token_id": 2})
+    assert got == {"model_type": "ministral3", "hidden_size": 8, "bos_token_id": 1, "eos_token_id": 9}
+    assert outer["text_config"]["bos_token_id"] is None
+
+
+def test_hf_source(tmp_path, monkeypatch):
+    """$PERSEUS_HF_SOURCE reads a (gated) repo id from a directory."""
+    _checkpoint(tmp_path, LLAMA32)
+    monkeypatch.setenv("PERSEUS_HF_SOURCE", f"other/model=nowhere,meta/gated={tmp_path}")
+    assert W.snapshot_dir("meta/gated") == str(tmp_path)
+    assert W.SafetensorsStore("meta/gated").config == LLAMA32
+
+
+@pytest.mark.parametrize("c", [LLAMA32, MINISTRAL3], ids=["llama32", "ministral3"])
+def test_multimodal_and_3b_matrices(tmp_path, c):
+    """block_matrices of the 3B geometries on head-interleaved, padded vectors: the HF projections of the normed input."""
+    store = _checkpoint(tmp_path, c)
+    assert {k: v for k, v in store.config.items() if k in c} == c and store.config["bos_token_id"] == 1
+    cfgs, d = _cfgs(c), A.model_dims(c, N=1024)
+    H, Hk, dh, D = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"], c["hidden_size"]
+    t = {k: v.astype(np.float64) for k, v in _tensors(c).items()}
+    x = np.random.default_rng(1).standard_normal(D)
+    pad = np.concatenate([x, np.zeros(d.hid - D)])
+    for b in range(c["num_hidden_layers"]):
+        m, p = W.block_matrices(store, cfgs, b, d), f"model.layers.{b}."
+        ln1, ln2, _, act = cfgs.block(b)
+        n1 = x * t[p + "input_layernorm.weight"] * ln1.descale
+        n2 = x * t[p + "post_attention_layernorm.weight"] * ln2.descale
+        heads = lambda v: v.reshape(d.d_head, d.H).T                     # column r = h + H i -> (head slot, lane)
+        for M, proj, g in ((m.Q, "q_proj", 1), (m.K, "k_proj", H // Hk), (m.V, "v_proj", H // Hk)):
+            got, want = heads(pad @ M), np.repeat((t[p + f"self_attn.{proj}.weight"] @ n1).reshape(-1, dh), g, axis=0)
+            np.testing.assert_allclose(got[:H], want, rtol=1e-9, atol=1e-9)
+            assert not got[H:].any()
+        o = np.random.default_rng(2).standard_normal((H, dh))
+        slots = np.zeros((d.H, d.d_head))
+        slots[:H] = o
+        got = slots.T.ravel() @ m.O
+        np.testing.assert_allclose(got[:D], t[p + "self_attn.o_proj.weight"] @ o.ravel(), rtol=1e-9, atol=1e-9)
+        assert not got[D:].any()
+        E = c["intermediate_size"]
+        np.testing.assert_allclose((pad @ m.Gate)[:E] * act.xmax, t[p + "mlp.gate_proj.weight"] @ n2, rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose((pad @ m.Up)[:E], t[p + "mlp.up_proj.weight"] @ n2, rtol=1e-9, atol=1e-9)
+        y = np.random.default_rng(3).standard_normal(E)
+        got = np.concatenate([y, np.zeros(d.E - E)]) @ m.Down
+        np.testing.assert_allclose(got[:D], t[p + "mlp.down_proj.weight"] @ y, rtol=1e-9, atol=1e-9)
 
 
 def _hf_bos_kv(tmp_path, c):
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
     store = _checkpoint(tmp_path, c)
+    if c["model_type"] == "ministral3":
+        pytest.importorskip("transformers.models.ministral3")
+    c = {"bos_token_id": 1, **c}
     cfg = transformers.AutoConfig.for_model(**{k: v for k, v in c.items() if k != "model_type"},
                                             model_type=c["model_type"])
     cfg._attn_implementation = "eager"
@@ -164,7 +254,7 @@ def _hf_bos_kv(tmp_path, c):
     return store, [(out[(b, "k")], out[(b, "v")]) for b in range(c["num_hidden_layers"])]
 
 
-@pytest.mark.parametrize("c", [LLAMA, GEMMA2], ids=["llama", "gemma2"])
+@pytest.mark.parametrize("c", [LLAMA, GEMMA2, LLAMA32, MINISTRAL3], ids=["llama", "gemma2", "llama32", "ministral3"])
 def test_bos_prefix_matches_hf(tmp_path, c):
     from perseus.examples.llama.prefix import bos_kv
     store, ref = _hf_bos_kv(tmp_path, c)

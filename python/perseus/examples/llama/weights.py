@@ -21,7 +21,7 @@ import numpy as np
 from perseus.impl.layout import Dims, rearrange_qkv_weights, rearrange_wo_weights
 from perseus.impl.linear import EncodedLinear
 
-from .arch import arch_of, model_dims
+from .arch import TEXT_PREFIX, arch_of, model_dims, text_config
 
 # The slot cache's builder key. Bump BUILDER_VERSION whenever what a slot vector holds changes (the matrices, their folds,
 # the encoding): python/tests/test_decoder_arch.py pins the builder's output on tiny checkpoints, so such an edit fails it
@@ -37,11 +37,26 @@ def builder_key() -> str:
 
 
 def snapshot_dir(name: str) -> str:
-    """The local snapshot of an HF repo id (or a directory as is)."""
+    """The local snapshot of an HF repo id (or a directory as is). $PERSEUS_HF_SOURCE (ID=SOURCE, comma separated) reads
+    a repo id from another repo or a directory: a gated checkpoint's mirror or local copy."""
+    name = dict(kv.split("=", 1) for kv in os.environ.get("PERSEUS_HF_SOURCE", "").split(",") if kv).get(name, name)
     if os.path.isdir(name):
         return name
     from huggingface_hub import snapshot_download
-    return snapshot_download(name, allow_patterns=["*.json", "*.safetensors"])
+    # consolidated*: the vendor's own single file of the same weights (Mistral)
+    return snapshot_download(name, allow_patterns=["*.json", "*.jinja", "*.safetensors"],
+                             ignore_patterns=["consolidated*", "original/*"])
+
+
+def read_config(path: str) -> dict:
+    """The decoder's config in the snapshot directory `path` (arch.text_config of its config.json)."""
+    out = []
+    for name in ("config.json", "generation_config.json"):
+        f = os.path.join(path, name)
+        if name == "config.json" or os.path.exists(f):
+            with open(f) as fh:
+                out.append(json.load(fh))
+    return text_config(*out)
 
 
 class SafetensorsStore:
@@ -59,15 +74,15 @@ class SafetensorsStore:
             for fn in glob.glob(os.path.join(self.dir, "*.safetensors")):
                 with safe_open(fn, "pt") as f:
                     self._where.update({k: fn for k in f.keys()})
-        with open(os.path.join(self.dir, "config.json")) as f:
-            self.config = json.load(f)
+        self.config = read_config(self.dir)
 
     def _key(self, name):
-        """The checkpoint's own name for `name`: a bare decoder (Gemma2Model, a pipeline's text encoder) has no
-        "model." prefix."""
-        if name not in self._where and name.startswith("model.") and name[6:] in self._where:
-            return name[6:]
-        return name
+        """The checkpoint's own name for `name`: a multimodal checkpoint's text model sits under arch.TEXT_PREFIX, a
+        bare decoder (Gemma2Model, a pipeline's text encoder) has no "model." prefix."""
+        if name in self._where:
+            return name
+        alts = [TEXT_PREFIX + name] + ([name[6:]] if name.startswith("model.") else [])
+        return next((k for k in alts if k in self._where), name)
 
     def has(self, name):
         return self._key(name) in self._where

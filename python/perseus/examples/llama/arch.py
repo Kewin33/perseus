@@ -17,6 +17,9 @@ entry (its calibrated configs and plan windows):
 - `query_scale`: the scores' 1/sqrt(.) (Gemma-2: query_pre_attn_scalar); the runtime applies 1/sqrt(head_dim), the
   builder folds the ratio into Q.
 - `sliding_window`: the local layers' attention window (Gemma-2); the port runs contexts within it (global attention).
+
+A multimodal checkpoint (Mistral 3: a Ministral-3 text model next to a vision tower) runs as its text model: `text_config`
+is its config, weights.SafetensorsStore and hf.load_model find its tensors under `TEXT_PREFIX`.
 """
 from __future__ import annotations
 
@@ -64,13 +67,41 @@ class Arch:
         return {"silu": "silu", "gelu_tanh": "gelu"}[self.act]
 
 
+# where a multimodal checkpoint keeps its text model's tensors (Mistral 3)
+TEXT_PREFIX = "language_model."
+
+
+def text_config(config: dict, generation: dict | None = None) -> dict:
+    """The decoder's own config: a multimodal checkpoint's `text_config`, any other config as it is (the slot cache
+    keys on it). The special token ids such a nested config leaves out come from the outer one, else from the
+    checkpoint's generation_config.json (`generation`)."""
+    inner = config.get("text_config")
+    if not isinstance(inner, dict) or "hidden_size" in config:
+        return config
+    out = dict(inner)
+    for k in ("bos_token_id", "eos_token_id", "pad_token_id"):
+        v = next((c[k] for c in (inner, config, generation or {}) if c.get(k) is not None), None)
+        if v is not None:
+            out[k] = v
+    return out
+
+
 def arch_of(config: dict) -> Arch:
-    """The Arch of an HF config (its model_type)."""
+    """The Arch of an HF config (its model_type; a multimodal one's text model)."""
+    config = text_config(config)
     mt = config.get("model_type")
     d, H = int(config["hidden_size"]), int(config["num_attention_heads"])
     head_dim = int(config.get("head_dim") or d // H)
     if mt == "llama":
         return Arch("llama", head_dim, tied=bool(config.get("tie_word_embeddings", False)))
+    if mt == "ministral3":
+        # Llama's block. Its extras do not act in this port's contexts: the YaRN attention factor is 1 (mscale =
+        # mscale_all_dim; calibrate checks HF's attention_scaling) and Llama 4's query scaling (llama_4_scaling_beta)
+        # is 1 below the rope's original_max_position_embeddings (16,384)
+        if config.get("sliding_window") is not None:
+            raise ValueError("ministral3: no sliding window attention in this port")
+        return Arch("ministral3", head_dim, tied=bool(config.get("tie_word_embeddings", False)),
+                    hf_module="transformers.models.ministral3.modeling_ministral3")
     if mt == "gemma2":
         qs = config.get("query_pre_attn_scalar")
         return Arch("gemma2", head_dim, norm_offset=1.0, pre_mlp_norm="pre_feedforward_layernorm",
@@ -79,7 +110,8 @@ def arch_of(config: dict) -> Arch:
                     embed_scale=math.sqrt(d), tied=bool(config.get("tie_word_embeddings", True)),
                     query_scale=None if qs is None or int(qs) == head_dim else float(qs) ** -0.5,
                     sliding_window=config.get("sliding_window"), hf_module="transformers.models.gemma2.modeling_gemma2")
-    raise ValueError(f"no decoder Arch for model_type {mt!r} (llama, gemma2): add one in examples/llama/arch.py")
+    raise ValueError(f"no decoder Arch for model_type {mt!r} (llama, ministral3, gemma2): add one in "
+                     f"examples/llama/arch.py")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -116,8 +148,10 @@ def model_entry(name: str) -> Model | None:
 
 def model_dims(config: dict, N: int = 32768):
     """The slot geometry: the hidden and MLP widths padded to powers of two, hid / head_dim head slots of which the model's
-    heads are the first (Llama: as many slots as heads; Gemma-2: 16 slots of 256, 8 live)."""
+    heads are the first (Llama-3-8B: as many slots as heads; Llama-3.2-3B: 32 slots of 128, 24 live; Gemma-2: 16 slots of
+    256, 8 live)."""
     from perseus.impl.layout import Dims
+    config = text_config(config)
     d, E, H = int(config["hidden_size"]), int(config["intermediate_size"]), int(config["num_attention_heads"])
     dh = arch_of(config).head_dim
     hid, Ep = 1 << (d - 1).bit_length(), 1 << (E - 1).bit_length()

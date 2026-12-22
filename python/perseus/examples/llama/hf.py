@@ -12,10 +12,11 @@ import importlib
 import inspect
 import json
 import os
+import re
 
 import numpy as np
 
-from .arch import arch_of, resolve_model
+from .arch import TEXT_PREFIX, arch_of, resolve_model
 
 NAME = resolve_model()
 
@@ -33,13 +34,12 @@ def select(name: str | None) -> str:
 
 @functools.cache
 def _config(name: str) -> dict:
-    from .weights import snapshot_dir
-    with open(os.path.join(snapshot_dir(name), "config.json")) as f:
-        return json.load(f)
+    from .weights import read_config, snapshot_dir
+    return read_config(snapshot_dir(name))
 
 
 def config() -> dict:
-    """The checkpoint's config.json."""
+    """The checkpoint's config.json (a multimodal checkpoint's: its text model's)."""
     return _config(NAME)
 
 
@@ -52,13 +52,31 @@ def load_model(dtype="float32", device="cuda"):
     if os.environ.get("PERSEUS_DEVICE") == "cpu":
         device = "cpu"
     from transformers import AutoModelForCausalLM
-    m = AutoModelForCausalLM.from_pretrained(NAME, dtype=getattr(torch, dtype), attn_implementation="eager")
+
+    from .weights import snapshot_dir
+    d = snapshot_dir(NAME)
+    m = AutoModelForCausalLM.from_pretrained(d, dtype=getattr(torch, dtype), attn_implementation="eager", **text_only(d))
     return m.to(device).eval()
+
+
+def text_only(d: str) -> dict:
+    """from_pretrained's arguments that load the text model alone from a multimodal checkpoint's directory ({} for any
+    other): its own config and its tensors' names without arch.TEXT_PREFIX (the vision tower's stay unread)."""
+    from .weights import read_config
+    with open(os.path.join(d, "config.json")) as f:
+        outer = json.load(f)
+    cfg = read_config(d)
+    if cfg.get("model_type") == outer.get("model_type"):
+        return {}
+    from transformers import AutoConfig
+    return {"config": AutoConfig.for_model(**cfg), "key_mapping": {"^" + re.escape(TEXT_PREFIX): ""}}
 
 
 def tokenizer():
     from transformers import AutoTokenizer
-    return AutoTokenizer.from_pretrained(NAME)
+
+    from .weights import snapshot_dir
+    return AutoTokenizer.from_pretrained(snapshot_dir(NAME))
 
 
 def _tokenizer_key() -> str:
