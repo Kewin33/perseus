@@ -7,6 +7,11 @@ levers (configs/model/approximation/README.md):
   largest degree meets max(the THOR composite's error on [-X, X], ACT_FLOOR), that degree; the lane mask folded into
   the series term by term where a leaf has no slack (`mask_fold` 2: no unit for the mask). Llama's SiLU: degree 28,
   depth 5.
+- `lnf` (not in the default steps; before `norms`): the final RMSNorm's band widened upwards to --lnf-safety times the
+  largest mean square the calibration saw (calibrate's --norm-safety: 2 for every site). Its mean square has a far
+  heavier tail than the blocks' (Llama-3.2-3B-Instruct: a held-out document reached 2.4 times the largest of 56
+  calibration windows, 13 times their median; every other site stayed within 1.2 times), and one value past the band
+  ends a run.
 - `design`: the SM_CHEB_GS reciprocal counts (impl.smcheb.design) over the cache lengths up to --kc-max.
 - `centre`: the softmax centred on key 0 (the BOS sink) up to --kc-max keys (scripts/utils/fit_llama_decode_sink.py
   for any Arch): on OpenWebText shard 0042's document starts through the fp32 model on the visible GPU, a layer's U* is
@@ -27,7 +32,7 @@ levers (configs/model/approximation/README.md):
   folded too (`gs_num`, `gs_num_refresh`, `gs_num_first`).
 
     python -m perseus.examples.llama.tune --model gemma2_2b --base BASE.json --out OUT.json \\
-        [--steps act,norms,design,centre,capfold,spru,flags]
+        [--steps act,lnf,norms,design,centre,capfold,spru,flags]
 """
 from __future__ import annotations
 
@@ -120,6 +125,22 @@ def norm_depth(coeffs, nr: int) -> int:
     """Levels of rms_norm's inverse square root: the seed (eval_chebyshev_bsgs: the affine, its own depth) and two per
     Newton iteration (poly.inv_sqrt_newton_d2)."""
     return 1 + series_depth(coeffs, eps=None)[1] + 2 * nr
+
+
+def tune_final_norm(cfg: dict, safety: float, target: float = 1e-5, max_deg: int = 63, log=print):
+    """`lnf`: the final norm's seed refitted on [cheb_lo, safety data_hi] (its lower end and output scale stand)."""
+    from perseus._paths import ASSETS
+    sys.path.insert(0, str(ASSETS / "scripts" / "utils"))
+    from refit_norm_cheb import fit_site
+    for name, j in cfg["norm"].items():
+        if name.startswith("layers.") or not j.get("cheb_coeffs"):
+            continue
+        lo, hi = float(j["cheb_lo"]), float(safety * j["data_hi"])
+        _, deg, nr, c, err = fit_site(lo, hi, float(j["inv_out_scale"]), target, max_deg)
+        dep = norm_depth(c, nr)
+        log(f"[lnf] {name}: band [{lo:.3g}, {j['cheb_hi']:.3g}] -> [{lo:.3g}, {hi:.3g}]: depth {j['depth']} -> {dep} "
+            f"(degree {deg} + {nr} Newton, err {err:.1e})")
+        j.update(cheb_coeffs=[float(v) for v in c], cheb_hi=hi, cheb_nr_iters=int(nr), depth=int(dep), fit_err=float(err))
 
 
 def tune_norms(cfg: dict, target: float = 1e-5, max_deg: int = 63, log=print):
@@ -372,6 +393,7 @@ def main(argv=None):
     ap.add_argument("--base", required=True, help="the calibrated config (perseus.examples.llama.calibrate)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--steps", default="act,norms,design,centre,capfold,spru,flags")
+    ap.add_argument("--lnf-safety", type=float, default=8.0, help="lnf: the final norm's band over its largest mean square")
     ap.add_argument("--kc-max", type=int, default=512, help="the longest cache the reciprocal counts cover")
     ap.add_argument("--docs", type=int, default=48, help="centre: documents fitted (as many again held out)")
     ap.add_argument("--owt", default=None, help="centre: OpenWebText shard 0042 (default: the HF cache's)")
@@ -388,6 +410,8 @@ def main(argv=None):
             tune_act(cfg, ar.act)
         elif s == "design":
             tune_design(cfg, a.kc_max)
+        elif s == "lnf":
+            tune_final_norm(cfg, a.lnf_safety)
         elif s == "norms":
             tune_norms(cfg)
         elif s == "centre":
@@ -399,7 +423,7 @@ def main(argv=None):
         elif s == "flags":
             tune_flags(cfg)
         else:
-            sys.exit(f"tune: no step {s!r} (act, norms, design, centre, capfold, spru, flags)")
+            sys.exit(f"tune: no step {s!r} (act, lnf, norms, design, centre, capfold, spru, flags)")
     cfg.setdefault("meta", {})["tune"] = {"steps": steps, "kc_max": a.kc_max, "base": os.path.basename(a.base)}
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, "w") as f:

@@ -3,6 +3,7 @@ and the approximated plaintext mirror's (stage B, ref.mirrored) on the same prom
 
     python -m perseus.examples.llama.bench tasks --model M --data BFCL_DATA_DIR --per-category 50 --out tasks.jsonl
     python -m perseus.examples.llama.bench run --model M --tasks tasks.jsonl --configs CFG --out run.jsonl [--shard 0/4]
+                                               [--answers a*.jsonl]      # A alone: the same without --configs
     python -m perseus.examples.llama.bench report run*.jsonl --tasks tasks.jsonl [--bfcl SITE_PACKAGES]
 
 `tasks` fixes the prompts as token ids (the checkpoint's chat template with its native tool format), so the encrypted run
@@ -157,6 +158,7 @@ def run(a):
     done = {json.loads(x)["id"] for x in open(a.out)} if os.path.exists(a.out) else set()
     rows = [r for i, r in enumerate(rows) if i % n == k and r["id"] not in done]
     cfgs = load_configs(a.configs) if a.configs else None
+    known = {r["id"]: r["a"] for fn in a.answers for r in map(json.loads, open(fn))}      # stage A of an earlier run
     model = hf.load_model(a.dtype)
     eos = model.generation_config.eos_token_id
     eos = {int(e) for e in (eos if isinstance(eos, (list, tuple)) else [eos])} | {tok.eos_token_id}
@@ -166,7 +168,8 @@ def run(a):
         for nb, batch in enumerate(bs := batches(rows, a.batch, a.batch_tokens)):
             prompts = [r["prompt"] for r in batch]
             t = time.time()
-            A = generate(model, prompts, a.max_new, eos, pad)
+            A = ([known[r["id"]] for r in batch] if all(r["id"] in known for r in batch)
+                 else generate(model, prompts, a.max_new, eos, pad))
             ta = time.time() - t
             recs = [{"id": r["id"], "model": hf.NAME, "prompt_tokens": len(r["prompt"]), "a": x, "a_text": tok.decode(x)}
                     for r, x in zip(batch, A)]
@@ -376,6 +379,7 @@ def main(argv=None):
     r = sub.add_parser("run", help="stages A and B")
     r.add_argument("--tasks", required=True)
     r.add_argument("--configs", default=None, help="the approximation configs of stage B (none: stage A alone)")
+    r.add_argument("--answers", nargs="*", default=[], help="runs whose stage A answers are taken over")
     r.add_argument("--shard", default="0/1", metavar="K/N", help="every N-th task from the K-th")
     r.add_argument("--batch", type=int, default=8)
     r.add_argument("--batch-tokens", type=int, default=6144)
